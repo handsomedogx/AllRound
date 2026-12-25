@@ -11,6 +11,7 @@ AllRound 复用相邻 MiniSkydive 仓库的 Windows 原生悬浮条和 Python �
 | [start-live.bat](start-live.bat) | 启动桌面控制模式并打开悬浮条。自由文字任务会向模型发送主屏幕截图、指令与同会话近期摘要，可实际控制键盘、鼠标和应用。 |
 | [start.bat](start.bat) | 本地模式，只能使用五条内置指令，不调用模型。 |
 | [stop.bat](stop.bat) | 停止后台服务。只关闭浏览器时，服务仍继续执行。 |
+| [backup.bat](backup.bat) | 在线备份两个模式的会话数据库，逐个校验，不上传到 Git。 |
 | [configure.bat](configure.bat) | 在记事本中编辑本机的 `.env`。首次使用从 [.env.example](.env.example) 创建。更换配置后先停止，再重新启动桌面控制模式。 |
 | [check.bat](check.bat) | 在隔离数据目录测试控制台、队列、模型适配和取消流程，不联网调用模型或操作桌面。 |
 | [upstream.bat](upstream.bat) | 对比当前 MiniSkydive 与官方 `origin/main` 的提交号。默认只读。 |
@@ -86,18 +87,26 @@ all-round/
 
 ## 开发和同步
 
-新机器需 Windows、Git、uv 和相邻的 MiniSkydive 源码。进入 AllRound 目录后执行以下 PowerShell 命令。首次安装依赖需要网络，当前锁文件按 Windows x64 和 Python 3.12 生成。
+新机器准备 Windows、Git 和 uv 后，在空的工作目录执行以下 PowerShell 命令。首次安装依赖需要网络，当前锁文件按 Windows x64 和 Python 3.12 生成。
 
 ```powershell
+git clone git@github.com:handsomedogx/AllRound.git
+Set-Location .\AllRound
 .\setup.bat
 .\check.bat
+.\start.bat
+```
+
+首次安装会在 AllRound 旁边下载官方 MiniSkydive，检出 [miniskydive.lock](miniskydive.lock) 记录的完整提交号。已有源码会保留，不自动切换分支或覆盖改动。新电脑的模型密钥需要单独配置，运行 `configure.bat` 后再用 `start-live.bat`。如需调试服务，先停止正在运行的实例。
+
+```powershell
 .\.venv\Scripts\python.exe -B -X utf8 run.py status
 .\.venv\Scripts\python.exe -B -X utf8 run.py serve
 ```
 
 最后一条为前台调试，按 Ctrl+C 退出。调试前请停掉后台实例。前台调试桌面控制模式可以追加 `--live`。单独拉起原生界面可执行 `run.py bar`。启动失败时查 `data/server.log` 和 `data/bar.log`。
 
-上游检查基线为 `3979e60`。只查看版本可双击 `upstream.bat`。需要更新时，先核对队列与桌面状态，然后在 PowerShell 中运行以下命令。
+只查看版本可双击 `upstream.bat`。需要更新时，先核对队列与桌面状态，然后在 PowerShell 中运行以下命令。
 
 ```powershell
 .\stop.bat
@@ -105,13 +114,19 @@ all-round/
 .\check.bat
 ```
 
-更新只允许干净的 `main` 进行快进，不会强制重置、切换分支或推送。更新后会运行兼容性测试。若更新引入新依赖，检查两个项目的 `pyproject.toml` 后再刷新锁文件、验证并重启。
+更新只允许干净的 `main` 进行快进，不会强制重置、切换分支或推送。更新后运行兼容性测试，通过后才刷新版本锁。请将新版 `miniskydive.lock` 提交到 AllRound。失败时上游工作区可能已前移，原锁不变，修复后重新运行 `upstream.bat --apply`。若更新引入新依赖，检查两个项目的 `pyproject.toml` 后再刷新锁文件、验证并重启。
 
 ```powershell
 uv pip compile --extra dev --no-header --no-annotate -o requirements.lock pyproject.toml ../MiniSkydive/pyproject.toml
 .\setup.bat
 .\check.bat
 ```
+
+## 备份历史
+
+在 AllRound 目录运行 `backup.bat`，可在服务运行时使用。每次生成独立的 `data/backups/<时间与编号>/` 目录，只有含 `COMPLETE` 标记的目录才通过了校验。备份包含已提交的任务、结果和模型记录，可能有敏感信息。它在本机同一磁盘上，不含 `.env`，换机前请单独保管。
+
+恢复前运行 `stop.bat`，保存好现有的 `data/live` 和 `data/local` 整个目录，再将备份中对应模式的 `tasks.sqlite3` 放入新建的空目录，避免混用旧 WAL 文件。重启后排队任务会继续执行，请先核对待办。
 
 ## 本机 API
 

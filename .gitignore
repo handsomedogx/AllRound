@@ -1,5 +1,6 @@
 /.venv/
 /data/
+/miniskydive.lock.tmp
 .env
 .env.*
 !.env.example

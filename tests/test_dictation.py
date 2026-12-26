@@ -1,107 +1,100 @@
-import asyncio
-from threading import Event
+"""Synthetic Win32 calls only. Never capture audio or press an actual key."""
+
+import ctypes
 from types import SimpleNamespace
+from unittest.mock import Mock, call
 
 import pytest
 
 from allround import dictation
 
+WIN, H = 0x5B, 0x48
+KEYS = [(WIN, 0), (H, 0), (H, 2), (WIN, 2)]
+
 
 @pytest.fixture(autouse=True)
-def isolated(monkeypatch, tmp_path):
-    def denied(*args, **kwargs):
-        pytest.fail("unexpected microphone, ASR or download")
-
-    monkeypatch.setattr(dictation, "default_local_asr_dir", lambda: tmp_path)
-    monkeypatch.setattr(dictation, "iter_microphone_pcm16", denied)
-    monkeypatch.setattr(dictation, "LocalSenseVoiceASR", denied)
-    monkeypatch.setattr(dictation, "ensure_sensevoice_model", denied)
-
-
-def test_download_is_separate_and_never_starts_recording(tmp_path, monkeypatch):
-    def download(directory):
-        assert directory == tmp_path
-        (directory / "tokens.txt").write_bytes(b"test")
-        (directory / "model.int8.onnx").write_bytes(b"test")
-
-    assert not dictation.cached()
-    with pytest.raises(RuntimeError, match="请先下载"):
-        asyncio.run(dictation.transcribe_once(Event()))
-    monkeypatch.setattr(dictation, "ensure_sensevoice_model", download)
-    dictation.download()
-    assert dictation.cached()
-    (tmp_path / "model.int8.onnx").write_bytes(b"")
-    assert not dictation.cached()
+def api(monkeypatch):
+    fake = SimpleNamespace(GetAsyncKeyState=Mock(return_value=0), SendInput=Mock(return_value=4))
+    fake.load = Mock(return_value=fake)
+    monkeypatch.setattr(dictation, "sys", SimpleNamespace(
+        platform="win32", getwindowsversion=lambda: SimpleNamespace(major=10),
+    ))
+    monkeypatch.setattr(dictation.ctypes, "WinDLL", fake.load, raising=False)
+    dictation._user32.cache_clear()
+    yield fake
+    dictation._user32.cache_clear()
 
 
-@pytest.mark.parametrize("manual", [True, False])
-def test_local_transcription_after_microphone_closes(monkeypatch, tmp_path, manual):
-    stop = Event()
-    closed = []
-    chunk = b"\x01\x00" * 480
-
-    async def mic(*, sample_rate):
-        assert sample_rate == 16000
-        try:
-            yield chunk
-            if manual:
-                stop.set()
-                await asyncio.Event().wait()  # No further callback from a stalled device.
-            else:
-                yield chunk * 700  # More than 20 seconds.
-        finally:
-            closed.append("mic")
-
-    class Recognizer:
-        def __init__(self, config, *, auto_download):
-            assert config.local_model_dir == str(tmp_path)
-            assert auto_download is False
-
-        async def transcribe(self, pcm, rate):
-            assert closed == ["mic"]
-            assert rate == 16000
-            assert len(pcm) == (len(chunk) if manual else rate * 2 * 20)
-            return SimpleNamespace(text="  听写完成  ")
-
-        async def aclose(self):
-            closed.append("asr")
-
-    monkeypatch.setattr(dictation, "cached", lambda: True)
-    monkeypatch.setattr(dictation, "iter_microphone_pcm16", mic)
-    monkeypatch.setattr(dictation, "LocalSenseVoiceASR", Recognizer)
-    assert asyncio.run(asyncio.wait_for(dictation.transcribe_once(stop), 1)) == "听写完成"
-    assert closed == ["mic", "asr"]
+def _sent(api):
+    batches = []
+    for invocation in api.SendInput.call_args_list:
+        count, inputs, size = invocation.args
+        assert size == (40 if ctypes.sizeof(ctypes.c_void_p) == 8 else 28)
+        assert count == len(inputs)
+        batch = []
+        for entry in inputs:
+            assert entry.type == 1
+            key = entry.data.ki
+            assert key.wScan == key.time == key.dwExtraInfo == 0
+            batch.append((key.wVk, key.dwFlags))
+        batches.append(batch)
+    return batches
 
 
-@pytest.mark.parametrize("failure", ["device", "timeout", "cancel"])
-def test_capture_failure_always_releases_stream(monkeypatch, failure):
-    started, closed = Event(), Event()
+def test_only_one_win_h_chord_and_no_text_or_submit(api):
+    # Low-order bits report earlier state changes, not an active key.
+    api.GetAsyncKeyState.return_value = 1
+    assert dictation.modifiers_pressed() is False
+    assert dictation.start_voice_typing() is None
+    assert _sent(api) == [KEYS]
+    api.load.assert_called_once_with("user32", use_last_error=True)
+    assert api.SendInput.argtypes == (ctypes.c_uint, ctypes.POINTER(dictation._Input), ctypes.c_int)
+    assert api.SendInput.restype is ctypes.c_uint
+    assert api.GetAsyncKeyState.restype is ctypes.c_int16
 
-    async def mic(**kwargs):
-        try:
-            started.set()
-            if failure == "device":
-                raise OSError("device unavailable")
-            await asyncio.Event().wait()
-            yield b""
-        finally:
-            closed.set()
 
-    async def check():
-        task = asyncio.create_task(dictation.transcribe_once(Event()))
-        if failure == "cancel":
-            while not started.is_set():
-                await asyncio.sleep(0)
-            task.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await task
-        else:
-            with pytest.raises(RuntimeError, match="麦克风"):
-                await task
-        assert closed.is_set()
+@pytest.mark.parametrize("held", [0x5B, 0x5C, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, H])
+def test_user_held_keys_are_never_released_or_combined_with_the_shortcut(api, held):
+    api.GetAsyncKeyState.side_effect = lambda key: -32768 if key == held else 0
+    assert dictation.modifiers_pressed() is (held != H)
+    with pytest.raises(RuntimeError, match="松开"):
+        dictation.start_voice_typing()
+    assert call(held) in api.GetAsyncKeyState.call_args_list
+    api.SendInput.assert_not_called()
 
-    if failure == "timeout":
-        monkeypatch.setattr(dictation, "_SECONDS", 0.05)
-    monkeypatch.setattr(dictation, "cached", lambda: True)
-    monkeypatch.setattr(dictation, "iter_microphone_pcm16", mic)
-    asyncio.run(asyncio.wait_for(check(), 2))
+
+@pytest.mark.parametrize("count, releases", [
+    (0, []), (1, [[(WIN, 2)]]), (2, [[(H, 2)], [(WIN, 2)]]), (3, [[(WIN, 2)]]),
+])
+def test_partial_input_releases_only_keys_left_pressed(api, count, releases):
+    api.SendInput.side_effect = [count, 1, 1]
+    with pytest.raises(RuntimeError, match=r"Win\+H"):
+        dictation.start_voice_typing()
+    assert _sent(api) == [KEYS, *releases]
+
+
+def test_native_failure_still_attempts_both_releases_even_when_first_release_fails(api):
+    api.SendInput.side_effect = [OSError("private"), OSError("private"), 1]
+    with pytest.raises(RuntimeError, match="语音键入") as error:
+        dictation.start_voice_typing()
+    assert "private" not in str(error.value)
+    assert _sent(api) == [KEYS, [(H, 2)], [(WIN, 2)]]
+
+
+@pytest.mark.parametrize("where", ["load", "GetAsyncKeyState"])
+def test_unavailable_api_does_not_send_input_or_expose_native_errors(api, where):
+    getattr(api, where).side_effect = OSError("private")
+    for action in (dictation.modifiers_pressed, dictation.start_voice_typing):
+        with pytest.raises(RuntimeError, match="Windows") as error:
+            action()
+        assert "private" not in str(error.value)
+    api.SendInput.assert_not_called()
+
+
+@pytest.mark.parametrize("platform, major", [("linux", 0), ("win32", 6)])
+def test_incompatible_platform_never_loads_user32(api, platform, major):
+    dictation.sys.platform = platform
+    dictation.sys.getwindowsversion = lambda: SimpleNamespace(major=major)
+    with pytest.raises(RuntimeError, match="Windows 10"):
+        dictation.start_voice_typing()
+    api.load.assert_not_called()

@@ -293,6 +293,32 @@ def test_resume_sends_only_context_and_current_frame_then_isolates_next_turn(tmp
     assert commands == ["say", "say"]
 
 
+def test_wechat_reference_images_reach_model_separately_from_desktop(tmp_path, monkeypatch):
+    sent = []
+
+    def respond(request):
+        if request.method != "POST":
+            return httpx.Response(404)
+        sent.append(json.loads(request.content)["messages"])
+        delta = {"choices": [{"delta": {"content": 'say "ok"\n'}}]}
+        return httpx.Response(200, text=f"data: {json.dumps(delta)}\n\ndata: [DONE]\n")
+
+    async def respond_only(self, cmd, frame):
+        assert cmd.verb == "say"
+        return ActionResult(command=cmd)
+
+    _mock_provider(monkeypatch, respond)
+    monkeypatch.setattr(engine.WindowsExecutor, "execute", respond_only)
+    service = engine.WindowsEngine(live=True, data_dir=tmp_path, base_url="https://example.org/v1")
+    frames = [engine._synthetic_frame(-1), engine._synthetic_frame(-2)]
+    assert asyncio.run(service.run("比较图片", attachment_images=frames)) == "ok"
+    reference = next(m for m in sent[0] if "微信附件参考图" in str(m))
+    assert sum(c["type"] == "image_url" for c in reference["content"]) == 2
+    assert "比较图片" in str(sent[0][-1]) and "image_url" in str(sent[0][-1])
+    assert asyncio.run(service.run("下一任务")) == "ok"
+    assert "微信附件参考图" not in str(sent[1])
+
+
 def test_bounded_history_prioritizes_latest_outcomes():
     history = [{"text": f"task-{i}", "result": "x" * 8000, "status": "completed"} for i in range(20)]
     history[-1]["result"] = "api-secret https://example.org/private data:image/png;base64,private"

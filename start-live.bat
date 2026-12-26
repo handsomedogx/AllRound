@@ -1,6 +1,6 @@
 @echo off
 setlocal
 cd /d "%~dp0"
-echo [AllRound LIVE] This mode sends screenshots to the configured model and can control your Windows desktop.
+echo [AllRound LIVE] The model can see and control the selected device, or both Windows and Android in cooperative mode.
 call start.bat --live
 exit /b %errorlevel%

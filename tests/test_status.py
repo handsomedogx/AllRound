@@ -43,7 +43,7 @@ def running():
 
 
 @pytest.mark.parametrize("state", ["completed", "failed", "interrupted", "cancelled"])
-def test_receipt_persists_after_card_closed(state):
+def test_terminal_state_remains_available_without_a_permanent_microphone_label(state):
     bar = FloatingBar.__new__(FloatingBar)
     bar._offline_since = None
     bar.mode = "live"
@@ -54,7 +54,7 @@ def test_receipt_persists_after_card_closed(state):
     bar.snapshot = snapshot(finished(state=state))
     assert state_of(bar.snapshot) == state
     label, _, busy, _ = bar._status_visual("")
-    assert label in {"已完成", "已失败", "已取消", "已中断"} and not busy
+    assert label == "" and not busy
 
 
 def test_busy_outranks_successful_step_and_previous_outcome():

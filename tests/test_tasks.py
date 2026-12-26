@@ -6,7 +6,7 @@ from threading import Barrier
 
 import pytest
 
-from allround.tasks import TaskStore
+from allround.tasks import ConversationsBusy, TaskStore
 
 
 @pytest.fixture
@@ -155,6 +155,8 @@ def test_upgrade_legacy_tasks_and_reopen_without_splitting_new_turns(tmp_path):
         assert db.reasoning(second, 1) is None
         assert db.conversation_title(first) == "旧任务"
         assert db.rename_conversation(first, "恢复的会话") == "恢复的会话"
+        assert db.archive_conversation(first, True)
+        assert [c["id"] for c in db.conversations()] == [second]
         assert db.get(first)["result"] == "保留结果"
         assert db.get(second)["error"] == "旧错误"
         assert db.get(second)["finished_at"] == "t6"
@@ -190,11 +192,14 @@ def test_conversation_order_search_and_pagination(store, monkeypatch):
     assert [c["id"] for c in summaries] == [cid, other["id"]]
     assert summaries[0] == {
         "id": cid,
+        "target": "windows",
+        "serial": "",
         "title": first["text"][:40],
         "updated_at": first["created_at"],
         "status": "queued",
         "task_count": 32,
         "last_text": "第30轮",
+        "archived": False,
     }
     assert store.conversations(limit=1, offset=1) == summaries[1:]
     assert store.conversations(query="第5轮") == summaries[:1]
@@ -258,6 +263,37 @@ def test_model_detail_is_separate_from_task_history_and_scoped_to_its_owner(stor
     assert store.reasoning(first, model["id"]) is None
 
 
+def test_archive_filters_whole_threads_before_search_and_pagination(store):
+    a = store.enqueue("首轮")["id"]
+    b = store.enqueue("另一组")["id"]
+    assert store.rename_conversation(a, "会话标题")
+    assert store.claim()["id"] == a
+    store.finish(a, "completed", result="结果关键字")
+    store.enqueue("来自第二轮的内容", a)
+    c = store.enqueue("独立记录")["id"]
+    assert store.archive_conversation(a, True)
+    assert store.archive_conversation(c, True)
+    assert store.archive_conversation(c, True)
+    assert [row["id"] for row in store.conversations(limit=1)] == [b]
+    assert store.conversations(query="第二轮") == []
+    assert store.conversations(archived=True, limit=1)[0]["id"] == c
+    [entry] = store.conversations(archived=True, offset=1)
+    assert entry["id"] == a and entry["archived"] is True
+    assert entry["task_count"] == 2 and entry["last_text"] == "来自第二轮的内容"
+    for query in ("标题", "首轮", "第二轮", "结果关键字"):
+        assert store.conversations(archived=True, query=query) == [entry]
+    assert not store.archive_conversation("missing", True)
+    with pytest.raises(ValueError):
+        store.archive_conversation(b, 1)
+    with pytest.raises(ValueError):
+        store.enqueue("无效设备", a, target="android", serial="test-phone")
+    assert store.conversation_info(a)["archived"] is True
+    assert not store.delete_conversation(a)
+    assert store.archive_conversation(a, False)
+    assert store.conversation_info(a)["archived"] is False
+    assert [row["id"] for row in store.conversations()] == [a, b]
+
+
 def test_conversation_delete_is_guarded_and_removes_only_its_own_history(store):
     cid = store.enqueue("第一轮")["id"]
     assert store.rename_conversation(cid, "工作计划") == "工作计划"
@@ -282,6 +318,107 @@ def test_conversation_delete_is_guarded_and_removes_only_its_own_history(store):
     assert store.conversations(query="工作计划") == []
     assert not store.delete_conversation(cid)
     assert store.conversation(other) == untouched
+
+
+def test_batch_handles_legacy_ids_multiple_turns_and_auto_restore(tmp_path):
+    path = tmp_path / "legacy.sqlite3"
+    legacy = "a" * 32
+    with closing(TaskStore(path)) as db:
+        first = db.enqueue("旧会话首轮")["id"]
+        second = db.enqueue("继续", first)["id"]
+        other = db.enqueue("另一个会话")["id"]
+    with closing(sqlite3.connect(path, autocommit=True)) as old:
+        old.execute("UPDATE tasks SET conversation_id=? WHERE conversation_id=?", (legacy, first))
+    with closing(TaskStore(path)) as db:
+        ids = [other, legacy]
+        db.rename_conversation(legacy, "旧标题")
+        assert db.claim()["id"] == first
+        assert db.add_event(first, "action", "已执行")
+        previous = db.conversation(legacy)
+        assert db.batch_conversations(ids, "archive") == 2
+        assert db.batch_conversations(ids, "archive") == 2
+        assert not db.conversations()
+        assert [row["id"] for row in db.conversations(archived=True)] == ids
+        assert db.conversation(legacy) == previous
+        assert db.conversation_info(legacy)["archived"] is True
+        with pytest.raises(ConversationsBusy, match="2 个会话"):
+            db.batch_conversations(ids, "delete")
+        assert db.batch_conversations(ids, "restore") == 2
+        assert db.batch_conversations(ids, "restore") == 2
+        assert not db.conversations(archived=True)
+        db.batch_conversations(ids, "archive")
+        final = db.enqueue("继续旧会话", legacy)["id"]
+        assert [row["id"] for row in db.conversations()] == [legacy]
+        assert db.conversation_title(legacy) == "旧标题"
+        assert db.archive_conversation(legacy, True)
+        assert db.archive_conversation(legacy, False)
+        assert [row["id"] for row in db.conversations(archived=True)] == [other]
+        assert db.finish(first, "completed")
+        assert db.cancel(other)
+        with pytest.raises(ConversationsBusy, match="1 个会话"):
+            db.batch_conversations(ids, "delete")
+        assert db.get(other) and db.events(first)
+        assert db.cancel(second) and db.cancel(final)
+        assert db.batch_conversations(ids, "delete") == 2
+        assert db.list_recent() == db.events(first) == []
+
+
+def test_batch_preserves_then_cascades_remote_and_schedule_records(store, monkeypatch):
+    monkeypatch.setattr("allround.tasks.crypt", lambda data, purpose, decrypt=False: data)
+    route = {"target": "windows", "serial": "", "text": "检查运行环境"}
+    store.save_schedule("", {**route, "name": "例行检查"}, "t1")
+    assert store.advance_schedule(store.schedules()[0], "t2", run_at="t1")
+    scheduled = store.claim()["id"]
+    assert store.finish(scheduled, "completed")
+    mail = {
+        **route, "id": "b" * 32, "message_id": "m", "sender": "a@example.org", "files": True, "reply": True,
+    }
+    assert store.record_mail("mail", 1, 1, mail)
+    assert store.claim()["id"] == mail["id"]
+    assert store.finish(mail["id"], "completed")
+    wechat = {**route, "message_id": "w", "context": "ctx", "receipt": "已收到", "has_input": True}
+    assert store.record_wechat("wx", "next", [wechat]) == 1
+    chat = store.wechat_reply("wx")["task_id"]
+    ids = [mail["id"], chat, scheduled]
+    assert store.batch_conversations(ids, "archive") == 3
+    assert store.next_reply()["task_id"] == mail["id"]
+    assert store.wechat_reply("wx")["task_id"] == chat
+    assert store.schedules()[0]["history"][0]["task_id"] == scheduled
+    assert store.batch_conversations(ids, "delete") == 3
+    assert not store.next_reply() and not store.wechat_reply("wx")
+    assert store.mail_cursor("mail") == (1, 1)
+    assert store.wechat_seen("wx", "w") and store.wechat_cursor("wx") == "next"
+    assert store.schedules()[0]["next_run"] == "t2" and not store.schedules()[0]["history"]
+    assert store.record_wechat("wx", "after", [wechat, {**wechat, "message_id": "w2"}]) == 1
+    assert store.list_recent()[0]["conversation_id"] != chat
+
+
+def test_batch_delete_cannot_race_a_follow_up_on_a_second_connection(tmp_path):
+    path = tmp_path / "shared.sqlite3"
+    with closing(TaskStore(path)) as db, closing(TaskStore(path)) as sender:
+        ids = [db.enqueue(text)["id"] for text in ("会话一", "会话二")]
+        for cid in ids:
+            assert db.cancel(cid)
+        ready = Barrier(2, timeout=5)
+
+        def follow_up():
+            ready.wait()
+            try:
+                return sender.enqueue("继续", ids[1])
+            except ValueError:
+                return None  # Deletion committed first.
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(follow_up)
+            ready.wait()
+            try:
+                assert db.batch_conversations(ids, "delete") == 2
+            except ConversationsBusy:
+                assert future.result() == db.list_recent()[0]
+                assert all(db.get(cid) for cid in ids)
+            else:
+                assert future.result() is None
+                assert db.list_recent() == []
 
 
 def test_last_finished_task_uses_completion_order_including_timestamp_ties(store, monkeypatch):

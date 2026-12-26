@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import sqlite3
 import time
 from contextlib import closing
 from threading import Event
@@ -11,7 +12,7 @@ from starlette.testclient import TestClient
 
 from allround import preview
 from allround.api import create_app
-from allround.config import BASE_URL, Settings
+from allround.config import BASE_URL, ModelConfig, Settings
 from allround.tasks import TaskStore
 
 
@@ -197,6 +198,148 @@ def test_conversation_management_and_confirmation(tmp_path):
         assert client.get("/api/status").json()["last_finished_task"] is None
 
 
+def test_archive_restore_and_delete_across_restarts(tmp_path):
+    desktop = TestDesktop()
+    with client_for(tmp_path, desktop) as client:
+        path = submit(client, "检查运行环境")
+        assert desktop.started.wait(1)
+        cid = client.get(path).json()["conversation_id"]
+        url = "/api/conversations/" + cid
+        archive = url + "/archive"
+        status = "/api/status?conversation_id=" + cid
+        assert client.get(url).json()["archived"] is False
+        for bad in (None, 0, 1, "true", []):
+            assert client.post(archive, json={"archived": bad}).status_code == 400
+        body = {"archived": True}
+        assert client.post(archive, json={}).status_code == 400
+        assert client.post(archive, json=body, headers={"X-AllRound": ""}).status_code == 403
+        assert client.post(archive, json=body, headers={"X-AllRound-Mode": "live"}).status_code == 409
+        assert client.get("/api/conversations?archived=invalid").status_code == 400
+        assert client.get("/api/status?conversation_id=invalid").status_code == 400
+        assert client.post("/api/conversations/bad/archive", json=body).status_code == 400
+        assert client.post(archive, json=body).json() == {"id": cid, "archived": True}
+        assert client.get("/api/conversations").json()["conversations"] == []
+        assert client.post(url + "/delete", json={"confirm": True}).status_code == 409
+        state = client.get(status).json()
+        assert state["active_task"]["archived"] is state["latest_task"]["archived"] is True
+        assert state["selected_conversation"] == {"id": cid, "archived": True, "title": "检查运行环境"}
+        desktop.release.set()
+        wait_for(client, path, "completed")
+        assert client.get(status).json()["last_finished_task"]["archived"] is True
+        before = client.get(url).json()
+    with client_for(tmp_path, TestDesktop()) as client:
+        assert client.get(url).json() == before and before["archived"] is True
+        [item] = client.get("/api/conversations?archived=true&q=运行").json()["conversations"]
+        assert item["archived"] is True and item["id"] == cid
+        assert client.post(archive, json={"archived": False}).json() == {"id": cid, "archived": False}
+        assert client.get("/api/conversations").json()["conversations"][0]["id"] == cid
+        assert client.post(archive, json=body).is_success
+        task = client.post("/api/tasks", json={"conversation_id": cid, "text": "查看屏幕尺寸"}).json()
+        wait_for(client, "/api/tasks/" + task["id"], "completed")
+        detail = client.get(url).json()
+        assert detail["archived"] is False and len(detail["tasks"]) == 2
+        assert client.post(archive, json=body).is_success
+        assert client.post(url + "/delete", json={"confirm": False}).status_code == 400
+        assert client.post(url + "/delete", json={"confirm": True}).is_success
+        assert client.get(url).status_code == 404
+        assert client.post(archive, json=body).status_code == 404
+        assert client.get(status).json()["selected_conversation"] == {"id": cid, "missing": True}
+        assert not client.get("/api/conversations?archived=true").json()["conversations"]
+
+
+def test_batch_requires_console_mode_valid_unique_ids_and_explicit_deletion(tmp_path):
+    path = "/api/conversations/batch"
+    with client_for(tmp_path, TestDesktop()) as client:
+        task = submit(client, "查看屏幕尺寸")
+        cid = wait_for(client, task, "completed")["conversation_id"]
+        body = {"ids": [cid], "action": "archive"}
+        assert client.post(path, json=body, headers={"X-AllRound": ""}).status_code == 403
+        assert client.post(path, json=body, headers={"X-AllRound-Mode": "live"}).status_code == 409
+        for invalid in (
+            None, [], cid, {}, [cid, cid], [cid, None], [cid, []], [cid, 1], ["A" * 32],
+            ["a" * 31], ["z" * 32], [cid + "\n"], [f"{n:032x}" for n in range(501)],
+        ):
+            assert client.post(path, json={**body, "ids": invalid}).status_code == 400
+        for invalid in (
+            {}, {"action": "archive"}, {"ids": [cid]}, {**body, "action": []},
+            {**body, "action": "remove"}, {**body, "all": True}, {**body, "confirm": True},
+        ):
+            assert client.post(path, json=invalid).status_code == 400
+        delete = {**body, "action": "delete"}
+        confirmations = ({}, {"confirm": 1}, {"confirm": False}, {"confirm": "true"}, {"confirm": None})
+        for confirmation in confirmations:
+            assert client.post(path, json=delete | confirmation).status_code == 400
+        assert client.get("/api/conversations/" + cid).json()["archived"] is False
+    with client_for(tmp_path, TestDesktop(), live=True) as client:
+        assert client.post(path, json=body).status_code == 404
+
+
+def test_batch_visibility_and_delete_are_all_or_nothing(tmp_path):
+    root = "/api/conversations"
+    path = root + "/batch"
+    desktop = TestDesktop()
+    with client_for(tmp_path, desktop, timeout=15) as client:
+        done = submit(client, "查看屏幕尺寸")
+        first = wait_for(client, done, "completed")["id"]
+        running = submit(client, "检查运行环境")
+        assert desktop.started.wait(1)
+        active = client.get(running).json()["id"]
+        waiting = submit(client, "查看屏幕尺寸")
+        queued = client.get(waiting).json()["id"]
+        ids = [first, queued, active]
+        before = client.get(root + "/" + first).json()
+
+        def batch(action, selected=ids):
+            data = {"action": action, "ids": selected}
+            if action == "delete":
+                data["confirm"] = True
+            return client.post(path, json=data)
+
+        assert batch("archive", [first, "f" * 32]).status_code == 404
+        assert client.get(root + "/" + first).json() == before
+        assert batch("archive").json() == {"ids": ids, "action": "archive", "count": 3}
+        assert client.get(root).json()["conversations"] == []
+        assert batch("restore", [first, "f" * 32]).status_code == 404
+        assert batch("delete", [first, "f" * 32, active]).status_code == 404
+        blocked = batch("delete")
+        assert blocked.status_code == 409 and "2 个会话" in blocked.json()["error"]
+        assert client.get(root + "/" + first).json() == {**before, "archived": True}
+        archived = client.get(root + "?archived=1").json()["conversations"]
+        assert {row["id"] for row in archived} == set(ids)
+        assert batch("restore").json() == {"ids": ids, "action": "restore", "count": 3}
+        assert client.get(root + "/" + first).json() == before
+        desktop.release.set()
+        wait_for(client, running, "completed")
+        wait_for(client, waiting, "completed")
+        assert batch("delete", [first, queued]).json() == {
+            "ids": [first, queued], "action": "delete", "count": 2,
+        }
+        assert client.get(done).status_code == client.get(waiting).status_code == 404
+        assert client.get(running).json()["status"] == "completed"
+        assert batch("delete").status_code == 404
+        assert client.get(root + "/" + active).status_code == 200
+
+
+def test_batch_limit_accepts_500_conversations_in_one_request(tmp_path):
+    path = tmp_path / "local/tasks.sqlite3"
+    ids = [f"{n:032x}" for n in range(500)]
+    TaskStore(path).close()
+    with closing(sqlite3.connect(path)) as db:
+        db.executemany(
+            """INSERT INTO tasks(id,conversation_id,text,status,created_at,finished_at)
+               VALUES (?, ?, '查看屏幕尺寸', 'cancelled', 't1', 't2')""",
+            ((cid, cid) for cid in ids),
+        )
+        db.commit()
+    with client_for(tmp_path, TestDesktop()) as client:
+        url = "/api/conversations/batch"
+        assert client.post(url, json={"ids": ids, "action": "archive"}).json()["count"] == 500
+        assert not client.get("/api/conversations").json()["conversations"]
+        payload = {"ids": ids, "action": "delete", "confirm": True}
+        assert client.post(url, json=payload).json()["count"] == 500
+        assert not client.get("/api/tasks").json()["tasks"]
+
+
 def test_model_detail_requires_explicit_request_and_matching_mode(tmp_path):
     desktop = TestDesktop()
     marker = "SYNTHETIC_DETAIL"
@@ -368,21 +511,17 @@ def test_console_guards_and_validation(tmp_path):
 
 
 def test_credentials_are_opt_in(tmp_path, monkeypatch):
-    for key in ("SKYDIVE_API_TOKEN", "SKYDIVE_API_BASE_URL", "SKYDIVE_MODEL"):
-        monkeypatch.delenv(key, raising=False)
     env = tmp_path / ".env"
-    with pytest.raises(ValueError):
-        Settings.load(True, tmp_path)
     env.write_text("SKYDIVE_API_BASE_URL=https://example.org/v1\nSKYDIVE_MODEL=test\n")
+    monkeypatch.setenv("SKYDIVE_API_TOKEN", "legacy")
     with pytest.raises(ValueError):
         Settings.load(True, tmp_path)
-    monkeypatch.setenv("SKYDIVE_API_TOKEN", "super-secret")
+    stored = ModelConfig("https://example.org/v1", "gui", "super-secret")
+    monkeypatch.setattr(ModelConfig, "load", lambda path: stored)
     assert not Settings.load(False, tmp_path).token
     settings = Settings.load(True, tmp_path)
     assert settings.token == "super-secret" and "super-secret" not in repr(settings)
-    monkeypatch.setenv("SKYDIVE_API_BASE_URL", "https://token@example.org/v1")
-    with pytest.raises(ValueError):
-        Settings.load(True, tmp_path)
+    assert settings.model == "gui"
 
 
 def test_conversation_survives_restart_and_queue_supplies_the_right_context(tmp_path):

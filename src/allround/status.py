@@ -1,5 +1,6 @@
 """Human-readable desktop state shared by the bar and the history window."""
 
+from dataclasses import dataclass
 from datetime import UTC, datetime
 
 STATES = {
@@ -13,6 +14,42 @@ STATES = {
     "idle": ("待命", "emerald"),
     "offline": ("未连接", "rose"),
 }
+
+
+@dataclass(frozen=True)
+class Target:
+    """A conversation keeps its original endpoint even when it goes offline."""
+
+    kind: str = "windows"
+    serial: str = ""
+
+    @classmethod
+    def from_record(cls, record):
+        return cls(record.get("target", "windows"), record.get("serial") or "")
+
+    @property
+    def label(self):
+        return {"windows": "Windows", "android": "手机", "cooperative": "协同"}.get(self.kind, "未知设备")
+
+    @property
+    def description(self):
+        if self.kind == "cooperative":
+            return f"协同  ·  Windows + {self.serial}"
+        return f"{self.label}  ·  {self.serial}" if self.serial else self.label
+
+    @property
+    def notice(self):
+        if self.kind == "cooperative":
+            return "模型可自行切换设备，查看并操作电脑和手机。"
+        return "模型会接收所选设备的画面并操作该设备。"
+
+    def submission(self, text, cid):
+        data = {"text": text, "conversation_id": cid}
+        # Preserve the original Windows request format. An Android request
+        # without a serial must reach server validation, never become Windows.
+        if self.kind != "windows":
+            data.update(target=self.kind, serial=self.serial)
+        return data
 
 
 def terminal(snapshot):

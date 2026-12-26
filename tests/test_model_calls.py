@@ -13,7 +13,7 @@ from skydive_agent.llm.client import UnifiedDualModeLLM
 from skydive_agent.types import ActionResult
 
 from allround import engine
-from allround.config import Settings
+from allround.config import ModelConfig, Settings
 from allround.model_calls import ObservedHTTP
 from allround.tasks import TaskStore
 from allround.worker import Worker
@@ -403,17 +403,10 @@ def test_reflection_errors_and_truncated_stream_never_retry(failure):
 
 
 def test_recording_toggle_separate_from_inference(tmp_path, monkeypatch):
-    for name in (
-        "SKYDIVE_API_BASE_URL",
-        "SKYDIVE_MODEL",
-        "SKYDIVE_API_TOKEN",
-        "ALLROUND_RECORD_REASONING",
-    ):
-        monkeypatch.delenv(name, raising=False)
-    env = tmp_path / ".env"
-    env.write_text(
-        "SKYDIVE_API_BASE_URL=http://localhost:8000/v1\nSKYDIVE_MODEL=demo\n", encoding="utf-8"
-    )
-    assert Settings.load(True, tmp_path).record_reasoning
+    form = {"base_url": "http://localhost:8000/v1", "model": "demo"}
+    monkeypatch.setattr(ModelConfig, "load", lambda path: ModelConfig().edit(form))
     monkeypatch.setenv("ALLROUND_RECORD_REASONING", "0")
+    assert Settings.load(True, tmp_path).record_reasoning
+    form["record_reasoning"] = False
+    monkeypatch.setenv("ALLROUND_RECORD_REASONING", "1")
     assert not Settings.load(True, tmp_path).record_reasoning

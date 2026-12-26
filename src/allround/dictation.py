@@ -1,90 +1,92 @@
-"""One-shot, on-device dictation. Only download() may contact a model mirror."""
+"""Open Windows voice typing for the focused task entry. Windows manages the microphone."""
 
-import asyncio
-import threading
-from contextlib import aclosing, suppress
-from pathlib import Path
+import ctypes
+import sys
+from contextlib import suppress
+from functools import cache
 
-from skydive_agent.audio.asr import LocalSenseVoiceASR, default_local_asr_dir, ensure_sensevoice_model
-from skydive_agent.audio.mic import iter_microphone_pcm16
-from skydive_agent.config import ASRConfig
-
-_RATE = 16_000
-_SECONDS = 20
-
-
-def _model_dir() -> Path:
-    directory = default_local_asr_dir().resolve()
-    project = Path(__file__).resolve().parents[2]
-    if directory.is_relative_to(project) or directory.is_relative_to(project.parent / "MiniSkydive"):
-        raise RuntimeError("请将用户语音缓存目录设在项目之外。")
-    return directory
+_WIN = 0x5B
+_H = 0x48
+_MODIFIERS = (_WIN, 0x5C, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5)  # Win, Shift, Ctrl, Alt (both sides).
+_INPUT_KEYBOARD = 1
+_KEYUP = 2
+_FAILURE = "无法打开 Windows 语音键入，请点击输入框后手动按 Win+H。"
+_API_ERRORS = (OSError, AttributeError, ctypes.ArgumentError, TypeError, ValueError)
 
 
-def cached() -> bool:
+class _KeyboardInput(ctypes.Structure):
+    _fields_ = (
+        ("wVk", ctypes.c_uint16), ("wScan", ctypes.c_uint16), ("dwFlags", ctypes.c_uint32),
+        ("time", ctypes.c_uint32), ("dwExtraInfo", ctypes.c_size_t),
+    )
+
+
+class _MouseInput(ctypes.Structure):
+    _fields_ = (
+        ("dx", ctypes.c_int32), ("dy", ctypes.c_int32), ("mouseData", ctypes.c_uint32),
+        ("dwFlags", ctypes.c_uint32), ("time", ctypes.c_uint32), ("dwExtraInfo", ctypes.c_size_t),
+    )
+
+
+class _InputData(ctypes.Union):
+    # SendInput needs the size of the entire union, including the larger mouse variant.
+    _fields_ = (("ki", _KeyboardInput), ("mi", _MouseInput))
+
+
+class _Input(ctypes.Structure):
+    _fields_ = (("type", ctypes.c_uint32), ("data", _InputData))
+
+
+@cache
+def _user32():
+    if sys.platform != "win32" or sys.getwindowsversion().major < 10:
+        raise RuntimeError("语音键入需要 Windows 10 或更高版本。")
+    dll = ctypes.WinDLL("user32", use_last_error=True)
+    dll.GetAsyncKeyState.argtypes = (ctypes.c_int,)
+    dll.GetAsyncKeyState.restype = ctypes.c_int16
+    dll.SendInput.argtypes = (ctypes.c_uint, ctypes.POINTER(_Input), ctypes.c_int)
+    dll.SendInput.restype = ctypes.c_uint
+    return dll
+
+
+def _pressed(keys: tuple[int, ...]) -> bool:
     try:
-        directory = _model_dir()
-        files = (directory / "model.int8.onnx", directory / "tokens.txt")
-        return all(file.is_file() and file.stat().st_size > 0 for file in files)
-    except (OSError, RuntimeError):
-        return False
+        api = _user32()
+        # Only the high bit reports whether the key is currently down.
+        return any(api.GetAsyncKeyState(key) & 0x8000 for key in keys)
+    except _API_ERRORS:
+        raise RuntimeError(_FAILURE) from None
 
 
-def download() -> None:
-    """Call explicitly on a background thread after user confirmation."""
+def modifiers_pressed() -> bool:
+    """Allow the entry to wait for the bar's own keyboard shortcut to be released."""
+    return _pressed(_MODIFIERS)
+
+
+def _send(*events: tuple[int, int]) -> int:
+    inputs = (_Input * len(events))()
+    for entry, (key, flags) in zip(inputs, events, strict=True):
+        entry.type = _INPUT_KEYBOARD
+        entry.data.ki.wVk = key
+        entry.data.ki.dwFlags = flags
+    return _user32().SendInput(len(inputs), inputs, ctypes.sizeof(_Input))
+
+
+def start_voice_typing() -> None:
+    """Ask Windows to type in the already focused entry without submitting its contents."""
+    if _pressed((*_MODIFIERS, _H)):
+        raise RuntimeError("请松开快捷键后重试语音键入。")
     try:
-        ensure_sensevoice_model(_model_dir())
-    except Exception as exc:
-        raise RuntimeError("语音模型下载失败，请检查网络和用户缓存目录。") from exc
-    if not cached():
-        raise RuntimeError("语音模型文件不完整，请重新下载。")
-
-
-async def _record(stop: threading.Event) -> bytes:
-    pcm = bytearray()
-    byte_limit = int(_RATE * _SECONDS) * 2
-
-    async def listen():
-        async with aclosing(iter_microphone_pcm16(sample_rate=_RATE)) as stream:
-            async for chunk in stream:
-                pcm.extend(chunk[: byte_limit - len(pcm)])
-                if stop.is_set() or len(pcm) >= byte_limit:
-                    return
-
-    # Poll independently of incoming audio so that a silent or unplugged device can be stopped.
-    loop = asyncio.get_running_loop()
-    deadline = loop.time() + _SECONDS
-    listener = asyncio.create_task(listen())
-    try:
-        while not listener.done() and not stop.is_set():
-            remaining = deadline - loop.time()
-            if remaining <= 0:
-                break
-            await asyncio.wait((listener,), timeout=min(remaining, 0.05))
-    finally:
-        listener.cancel()
-        with suppress(asyncio.CancelledError):
-            await listener
-    return bytes(pcm)
-
-
-async def transcribe_once(stop: threading.Event) -> str:
-    if not cached():
-        raise RuntimeError("请先下载本地语音模型。")
-    if stop.is_set():
-        raise RuntimeError("听写已停止。")
-    try:
-        pcm = await _record(stop)
-    except Exception as exc:
-        raise RuntimeError("无法录音，请检查默认麦克风和 Windows 麦克风权限。") from exc
-    if not pcm:
-        raise RuntimeError("没有收到录音，请检查麦克风后重试。")
-    try:
-        config = ASRConfig(local_model_dir=str(_model_dir()))
-        async with aclosing(LocalSenseVoiceASR(config, auto_download=False)) as recognizer:
-            text = (await recognizer.transcribe(pcm, _RATE)).text.strip()
-    except Exception as exc:
-        raise RuntimeError("本地语音识别失败，请检查语音模型和运行环境。") from exc
-    if not text:
-        raise RuntimeError("没有识别到语音，请靠近麦克风再试。")
-    return text
+        sent = _send((_WIN, 0), (_H, 0), (_H, _KEYUP), (_WIN, _KEYUP))
+    except _API_ERRORS:
+        sent = None  # Unknown state after a native call failure, try both releases.
+    if sent == 4:
+        return
+    # SendInput returns the number of inserted events. Never synthesize another key-down.
+    if sent in (2, None):
+        with suppress(*_API_ERRORS):
+            _send((_H, _KEYUP))
+    if sent != 0:
+        with suppress(*_API_ERRORS):
+            _send((_WIN, _KEYUP))
+    raise RuntimeError(_FAILURE)

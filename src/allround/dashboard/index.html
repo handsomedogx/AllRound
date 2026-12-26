@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light">
-  <title>会话记录 · AllRound</title>
+  <title>管理中心 · AllRound</title>
   <link rel="stylesheet" href="/style.css">
   <script src="/app.js" defer></script>
 </head>
@@ -17,8 +17,17 @@
     <symbol id="menu" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="3"/><path d="M9 4v16"/></symbol>
     <symbol id="search-icon" viewBox="0 0 24 24"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></symbol>
     <symbol id="plus" viewBox="0 0 24 24"><path d="M12 4v16M4 12h16"/></symbol>
+    <symbol id="clock-icon" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 6v6l4 2"/></symbol>
     <symbol id="chat" viewBox="0 0 24 24"><path d="M7 4h10a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-7l-5 3v-3.5A4 4 0 0 1 3 14V8a4 4 0 0 1 4-4Z"/><path d="M8 9h8m-8 4h4"/></symbol>
+    <symbol id="more-icon" viewBox="0 0 24 24"><path d="M5 12h.1M12 12h.1M19 12h.1" stroke-width="3.5"/></symbol>
+    <symbol id="select-icon" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="4"/><path d="m7.5 12 3 3 6-6"/></symbol>
+    <symbol id="rename-icon" viewBox="0 0 24 24"><path d="M15 5l4 4M4 20l4.5-1L21 6.5a1.5 1.5 0 0 0 0-2l-1.5-1.5a1.5 1.5 0 0 0-2 0L5 15.5Z"/></symbol>
+    <symbol id="archive-icon" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="4" rx="1"/><path d="M5 8v11a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8M10 12h4"/></symbol>
+    <symbol id="restore-icon" viewBox="0 0 24 24"><path d="M4 10a8.5 8.5 0 1 1 1 7M4 4v6h6M12 8v5l3 2"/></symbol>
+    <symbol id="trash-icon" viewBox="0 0 24 24"><path d="M3 6h18M9 6V3h6v3M5.5 6l1 13a2 2 0 0 0 2 2h7a2 2 0 0 0 2-2l1-13M10 10v7m4-7v7"/></symbol>
     <symbol id="tune" viewBox="0 0 24 24"><path d="M3 7h4m4 0h10M3 17h10m4 0h4"/><circle cx="9" cy="7" r="2.5"/><circle cx="15" cy="17" r="2.5"/></symbol>
+    <symbol id="mail-icon" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="3"/><path d="m3 6 9 7 9-7"/></symbol>
+    <symbol id="wechat-icon" viewBox="0 0 24 24"><path d="M15.5 8.5C15 5.4 12.3 3 8.5 3 4.6 3 1.7 5.6 1.7 9c0 1.9 1 3.6 2.7 4.7L4 16.5l3.4-1.9M11.7 6.8h.1M6 6.8h.1"/><path d="M22.4 14c0-3-2.9-5.5-6.6-5.5s-6.7 2.5-6.7 5.5 3 5.5 6.7 5.5q.8 0 1.5-.2l3.2 1.7-.4-2.8a5 5 0 0 0 2.3-4.2ZM13.4 13h.1m4.6 0h.1"/></symbol>
     <symbol id="monitor" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="13" rx="2"/><path d="M12 17v4m-4 0h8"/></symbol>
     <symbol id="down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
     <symbol id="close" viewBox="0 0 24 24"><path d="M6 6l12 12M6 18 18 6"/></symbol>
@@ -32,20 +41,39 @@
       <button class="square mobile" id="close-side" aria-label="关闭会话记录"><svg class="icon"><use href="#close"/></svg></button>
     </div>
     <button id="new-chat" class="primary"><svg class="icon"><use href="#plus"/></svg>新建会话</button>
-    <label class="search">
-      <svg class="icon"><use href="#search-icon"/></svg>
-      <input id="search" type="search" maxlength="100" placeholder="搜索会话" aria-label="搜索会话">
-    </label>
-    <nav aria-label="会话记录">
+    <button id="schedules-open" aria-haspopup="dialog" disabled><svg class="icon"><use href="#clock-icon"/></svg>定时任务</button>
+    <div class="history-filters" role="group" aria-label="会话范围">
+      <button id="recent-chats" aria-pressed="true" aria-controls="history">最近</button>
+      <button id="archived-chats" aria-pressed="false" aria-controls="history">已归档</button>
+    </div>
+    <div class="history-tools">
+      <label class="search">
+        <svg class="icon"><use href="#search-icon"/></svg>
+        <input id="search" type="search" maxlength="100" placeholder="搜索最近会话" aria-label="搜索最近会话">
+      </label>
+      <button id="multi-toggle" aria-pressed="false" aria-controls="history" disabled>
+        <svg class="icon" aria-hidden="true"><use href="#select-icon"/></svg><span>多选</span>
+      </button>
+    </div>
+    <div id="selection-summary" hidden>
+      <label><input type="checkbox" id="select-loaded">全选已加载会话</label>
+      <span id="selection-count" role="status"></span>
+    </div>
+    <nav id="chat-list" aria-label="会话记录">
       <div id="history"></div>
-      <p id="no-history">正在读取记录…</p>
+      <p id="no-history" role="status">正在读取记录…</p>
       <button id="more-chats" class="text-button" hidden>加载更多会话</button>
     </nav>
-    <footer>
+    <div id="batch-actions" hidden>
+      <button id="batch-archive" class="primary" disabled></button>
+      <button id="batch-delete" class="destructive" disabled><svg class="icon" aria-hidden="true"><use href="#trash-icon"/></svg>删除</button>
+    </div>
+    <footer id="station-footer">
       <svg class="icon"><use href="#monitor"/></svg>
       <div>
         <strong>Windows 工作站</strong>
         <div class="info"><span id="connection" role="status">正在连接</span><span id="resolution"></span></div>
+        <div class="info" id="queue-status"></div>
       </div>
     </footer>
   </aside>
@@ -55,17 +83,32 @@
       <button id="open-side" class="square mobile" aria-label="打开会话记录" aria-controls="side" aria-expanded="false"><svg class="icon"><use href="#menu"/></svg></button>
       <div class="heading">
         <h1 id="title">会话记录</h1>
-        <div id="meta"></div>
+        <div class="info">
+          <div id="meta"></div>
+          <button id="conversation-open" aria-haspopup="menu" aria-expanded="false" aria-controls="conversation-menu" hidden>管理会话<svg class="icon" aria-hidden="true"><use href="#down"/></svg></button>
+        </div>
       </div>
       <span id="mode" hidden></span>
       <span id="model-name" hidden></span>
-      <button id="configure" aria-label="模型配置" title="模型配置">
+      <button class="settings-button mobile" id="schedules-mobile" aria-label="定时任务" title="定时任务" aria-haspopup="dialog" disabled>
+        <svg class="icon"><use href="#clock-icon"/></svg>
+      </button>
+      <button class="settings-button" id="wechat-open" aria-label="微信任务" title="微信任务" aria-haspopup="dialog" disabled>
+        <svg class="icon"><use href="#wechat-icon"/></svg><span>微信任务</span>
+      </button>
+      <button class="settings-button" id="mail-open" aria-label="邮件任务" title="邮件任务" aria-haspopup="dialog" disabled>
+        <svg class="icon"><use href="#mail-icon"/></svg><span>邮件任务</span>
+      </button>
+      <button class="settings-button" id="configure" aria-label="模型配置" title="模型配置" aria-haspopup="dialog" disabled>
         <svg class="icon"><use href="#tune"/></svg><span>模型配置</span>
+      </button>
+      <button class="settings-button" id="settings-open" aria-label="工作站设置" title="工作站设置" aria-haspopup="dialog" disabled>
+        <svg class="icon"><use href="#monitor"/></svg><span>工作站设置</span>
       </button>
     </header>
     <div id="warning" class="notice" role="alert" hidden></div>
     <div id="active" hidden>
-      <a id="active-link"></a><button class="stop" id="stop-active">停止</button>
+      <a id="active-link"></a><button class="stop" id="stop-active">停止任务</button>
     </div>
 
     <div id="view" tabindex="0" aria-label="对话与执行记录">
@@ -75,6 +118,7 @@
           <svg width="52" height="52" aria-hidden="true"><use href="#logo"/></svg>
           <h2 id="intro">新会话</h2>
           <p id="intro-text"></p>
+          <button id="copy-draft" class="text-button" hidden>复制草稿</button>
         </div>
         <div id="tasks"></div>
       </div>
@@ -83,6 +127,19 @@
     <div class="dock center">
       <button id="latest" hidden>回到最新<svg class="icon"><use href="#down"/></svg></button>
       <form id="composer">
+        <div id="archive-hint" hidden>已归档 · 继续发送任务后，会话将自动回到「最近」。</div>
+        <div id="new-route" hidden>
+          <fieldset id="new-target" aria-label="选择新会话的控制目标">
+            <label><input type="radio" name="target" value="windows" checked>Windows</label>
+            <label><input type="radio" name="target" value="android">手机</label>
+            <label><input type="radio" name="target" value="cooperative">协同</label>
+          </fieldset>
+          <div id="new-phone-row" hidden>
+            <select id="new-phone" aria-label="选择已授权手机"></select>
+            <button type="button" id="new-refresh">刷新</button>
+            <button type="button" id="new-manage" aria-haspopup="dialog">管理手机</button>
+          </div>
+        </div>
         <textarea id="prompt" aria-label="输入任务" rows="2" maxlength="2000" required aria-describedby="hint" placeholder="正在连接工作站…" spellcheck="false"></textarea>
         <div class="bottom">
           <div id="shortcut-wrap">
@@ -105,21 +162,331 @@
     </div>
   </main>
 
-  <dialog id="guide" aria-labelledby="guide-title">
+  <dialog id="schedules-dialog" aria-labelledby="schedules-title">
     <div class="dialog-top">
-      <h2 id="guide-title">模型配置</h2>
-      <button type="button" class="square" id="dismiss" aria-label="关闭"><svg class="icon"><use href="#close"/></svg></button>
+      <h2 id="schedules-title">定时任务</h2>
+      <button type="button" class="square" id="schedules-dismiss" aria-label="关闭定时任务"><svg class="icon"><use href="#close"/></svg></button>
     </div>
-    <p id="current-model"></p>
-    <ol>
-      <li>在 AllRound 项目目录中运行 <code>configure.bat</code>，编辑 <code>.env</code> 文件。</li>
-      <li>填入支持图片输入的 OpenAI 兼容接口配置。</li>
-    </ol>
-    <pre>SKYDIVE_API_BASE_URL=https://api.example.com/v1
-SKYDIVE_MODEL=模型名称
-SKYDIVE_API_TOKEN=你的密钥</pre>
-    <p>保存后运行 <code>start-live.bat</code> 启用桌面控制。更新已运行的模型配置时，请先运行 <code>stop.bat</code>。</p>
-    <div class="notice">“测试视觉模型”仅发送合成测试图。自由文字任务会把桌面截图和指令发给模型，并可操作电脑。按 Esc 可中断当前模型任务。请妥善保管本机密钥。</div>
+    <div class="schedules-content">
+      <p id="schedule-hint">按工作站本机时间执行。请保持电脑唤醒、后台服务运行。关闭网页或悬浮条不影响定时任务。</p>
+      <div id="schedules-feedback" role="status" hidden></div>
+      <div id="schedules-overview">
+        <div class="schedule-toolbar">
+          <span id="schedule-summary"></span>
+          <button type="button" id="schedules-refresh">刷新</button>
+          <button type="button" id="schedule-new" class="primary"><svg class="icon"><use href="#plus"/></svg>新建定时任务</button>
+        </div>
+        <div id="schedule-list"></div>
+      </div>
+      <form id="schedule-form" hidden autocomplete="off">
+        <fieldset id="schedule-fields">
+          <h3 id="schedule-editor-title">新建定时任务</h3>
+          <label>任务名称<input id="schedule-name" maxlength="80" required placeholder="例如，每周整理工作报告"></label>
+          <div class="schedule-timing">
+            <label>重复方式
+              <select id="schedule-frequency">
+                <option value="once">仅一次</option><option value="daily">每天</option>
+                <option value="weekly">每周</option><option value="interval">按分钟间隔</option>
+              </select>
+            </label>
+            <label id="schedule-date-row">日期<input type="date" id="schedule-date" required></label>
+            <label id="schedule-time-row">时间<input type="time" id="schedule-time" required></label>
+            <label id="schedule-interval-row" hidden>间隔（分钟）<input type="number" id="schedule-interval" min="1" max="525600" step="1" value="60" required></label>
+          </div>
+          <small id="schedule-interval-info" hidden>保存或恢复后开始计时。立即执行不会改变间隔。</small>
+          <div id="schedule-days" role="group" aria-label="每周执行日" hidden>
+            <label><input type="checkbox" value="1">周一</label><label><input type="checkbox" value="2">周二</label>
+            <label><input type="checkbox" value="3">周三</label><label><input type="checkbox" value="4">周四</label>
+            <label><input type="checkbox" value="5">周五</label><label><input type="checkbox" value="6">周六</label>
+            <label><input type="checkbox" value="7">周日</label>
+          </div>
+          <label id="schedule-local" hidden>内置指令
+            <select id="schedule-command"></select>
+            <small>本地模式仅能定时执行内置指令。</small>
+          </label>
+          <div id="schedule-live" hidden>
+            <div class="schedule-timing">
+              <label>执行设备
+                <select id="schedule-target"><option value="windows">Windows</option><option value="android">手机</option><option value="cooperative">跨设备协同</option></select>
+              </label>
+              <label id="schedule-phone-row" hidden>已授权手机<select id="schedule-phone" required></select></label>
+              <button type="button" id="schedule-phones" hidden>刷新设备</button>
+            </div>
+            <small id="schedule-phone-info" role="status"></small>
+            <label>任务内容<textarea id="schedule-text" rows="3" maxlength="2000" required placeholder="描述每次执行时要完成的任务…"></textarea></label>
+            <small>到点后自动执行。模型可接收所选设备的画面并操作设备。</small>
+          </div>
+          <label class="bar-check"><input type="checkbox" id="schedule-enabled" checked>启用定时任务</label>
+          <div class="error" id="schedule-error" role="alert" hidden></div>
+          <div class="schedule-toolbar">
+            <button type="button" id="schedule-cancel">返回列表</button>
+            <button type="submit" class="primary" id="schedule-save">保存任务</button>
+          </div>
+        </fieldset>
+      </form>
+    </div>
+  </dialog>
+
+  <div id="conversation-panel" hidden>
+    <div id="conversation-menu" role="menu" aria-label="会话操作">
+      <button role="menuitem" id="conversation-rename"><svg class="icon" aria-hidden="true"><use href="#rename-icon"/></svg>重命名</button>
+      <button role="menuitem" id="conversation-select"><svg class="icon" aria-hidden="true"><use href="#select-icon"/></svg>多选会话</button>
+      <button role="menuitem" id="conversation-archive"></button>
+      <div role="separator"></div>
+      <button role="menuitem" id="conversation-delete" class="destructive"><svg class="icon" aria-hidden="true"><use href="#trash-icon"/></svg>删除会话</button>
+    </div>
+    <form id="conversation-form" hidden>
+      <strong id="conversation-title"></strong>
+      <input id="conversation-name" aria-label="会话名称" maxlength="80" autocomplete="off" required>
+      <p id="conversation-sample" hidden></p>
+      <p id="conversation-hint"></p>
+      <div class="conversation-actions">
+        <button type="button" id="conversation-dismiss">取消</button>
+        <button type="submit" id="conversation-apply" class="primary"></button>
+      </div>
+    </form>
+    <div id="conversation-feedback" role="alert" hidden></div>
+  </div>
+
+  <dialog id="settings-dialog" aria-labelledby="settings-title">
+    <div class="dialog-top">
+      <h2 id="settings-title">工作站设置</h2>
+      <button type="button" class="square" id="settings-dismiss" aria-label="关闭工作站设置"><svg class="icon"><use href="#close"/></svg></button>
+    </div>
+    <fieldset id="bar-fields">
+      <div id="system-status"></div>
+      <label class="bar-check"><input type="checkbox" id="bar-enabled" disabled>显示桌面悬浮条</label>
+      <small>更改立即生效。关闭后服务和收信继续运行，下次启动也不显示悬浮条。可回到本页重新开启。</small>
+      <label class="bar-check"><input type="checkbox" id="preview-enabled" aria-describedby="preview-hint preview-state" disabled>悬浮条上方预览模型思考</label>
+      <small id="preview-hint">模型返回思考文本时，悬浮条上方显示最新两行。点击「展开」可滚动查看，点「×」仅隐藏当前任务的预览。输入框获得焦点、有草稿、打开会话菜单或任务结束时，预览自动隐藏。关闭预览不影响会话记录。</small>
+      <small id="preview-state"></small>
+      <div id="bar-feedback" role="status"></div>
+    </fieldset>
+    <fieldset id="phone-fields">
+      <div class="phone-heading">
+        <h3>Android 手机</h3>
+        <button type="button" id="phones-refresh">刷新设备</button>
+      </div>
+      <small id="phones-usage">网页新会话切换到手机或协同时优先选用默认手机。微信和邮件需要单独选择设备并保存。</small>
+      <details id="usb-help">
+        <summary>首次连接手机 · USB</summary>
+        <ol>
+          <li>从 Android 官网下载 <a href="https://developer.android.com/tools/releases/platform-tools" target="_blank" rel="noopener noreferrer">SDK Platform-Tools（Windows）</a>，解压后把 <code>platform-tools</code> 文件夹放在项目目录，或将它加入 PATH 后重启工作站。</li>
+          <li>在手机「关于手机」中连续点按版本号，开启开发者选项，再打开「USB 调试」。</li>
+          <li>用 USB 数据线连接电脑，解锁手机，在手机上确认允许这台电脑调试。只授权自己信任的电脑。</li>
+          <li>点击「刷新设备」，手机在线后可添加备注、记住手机或设为默认。运行 <code>start-live.bat</code> 后可在网页新会话中选择手机或协同。</li>
+        </ol>
+      </details>
+      <div id="phones-feedback" role="status"></div>
+      <div id="phone-list"></div>
+      <details id="wireless-help">
+        <summary>无线调试 · Android 11 及以上</summary>
+        <p>只连接本人局域网中的手机。电脑和手机连入同一可信 Wi-Fi，在手机开发者选项中打开「无线调试」。</p>
+        <form id="pair-form" autocomplete="off">
+          <label>配对地址<input id="pair-address" required placeholder="192.168.1.10:37123" spellcheck="false" autocapitalize="none"></label>
+          <label>配对码<input id="pair-code" type="password" inputmode="numeric" required pattern="[0-9]{6}" maxlength="6" placeholder="六位数字" autocomplete="off"></label>
+          <button type="submit">配对</button>
+        </form>
+        <small>在手机上选择「使用配对码配对设备」，填写弹窗中的 IP、配对端口和配对码。已配对可跳过。</small>
+        <form id="connect-form" autocomplete="off">
+          <label>连接地址<input id="connect-address" required placeholder="192.168.1.10:40531" spellcheck="false" autocapitalize="none"></label>
+          <button type="submit">连接</button>
+        </form>
+        <small>返回手机「无线调试」主页面，填写这里的 IP 和连接端口。连接端口通常与配对端口不同。</small>
+        <div id="wireless-feedback" role="status" hidden></div>
+      </details>
+    </fieldset>
+  </dialog>
+
+  <dialog id="wechat-dialog" aria-labelledby="wechat-title">
+    <div class="dialog-top">
+      <h2 id="wechat-title">微信任务</h2>
+      <span id="wechat-mode">ClawBot</span>
+      <button type="button" class="square" id="wechat-dismiss" aria-label="关闭微信设置"><svg class="icon"><use href="#close"/></svg></button>
+    </div>
+    <div id="wechat-local" hidden>微信任务需要模型模式。请先在「模型配置」中保存设置，运行 <code>start-live.bat</code> 后再扫码绑定。</div>
+    <div id="wechat-live" hidden>
+      <fieldset id="wechat-fields" disabled>
+        <div class="wechat-account">
+          <div>
+            <strong id="wechat-owner"></strong>
+            <small id="wechat-login-hint"></small>
+          </div>
+          <div class="wechat-buttons">
+            <button type="button" id="wechat-login" class="primary">扫码绑定</button>
+            <button type="button" id="wechat-cancel" hidden>取消扫码</button>
+            <button type="button" id="wechat-unbind" class="stop" hidden>解除绑定</button>
+          </div>
+          <img id="wechat-qr" alt="用本人微信扫描此二维码绑定 ClawBot" hidden>
+          <form id="wechat-pin-form" autocomplete="off" hidden>
+            <label>微信验证码
+              <input id="wechat-pin" type="password" inputmode="numeric" autocomplete="off" placeholder="输入微信提示的验证码" required>
+            </label>
+            <button type="submit" class="primary">确认</button>
+          </form>
+        </div>
+        <div id="wechat-settings" hidden>
+          <label class="wechat-check"><input type="checkbox" id="wechat-enabled">启用微信任务，收到私聊后自动执行</label>
+          <div class="notice">启用后，模型会接收所选设备的画面和指令，并可操作 Windows 桌面、授权手机及已登录的应用。</div>
+          <label class="wechat-check"><input type="checkbox" id="wechat-progress" aria-describedby="wechat-progress-hint" checked>微信实时状态</label>
+          <small id="wechat-progress-hint">向微信发送“正在输入”和工具开始、结束状态。状态中不包含操作参数、截图或模型思考内容。显示效果取决于微信版本。</small>
+          <label class="wechat-check">
+            <input type="checkbox" id="wechat-attachments" aria-describedby="wechat-file-hint" aria-controls="wechat-file-limits">收发图片和附件
+          </label>
+          <small id="wechat-file-hint">仅限 Windows 模型任务。开启后，微信会收到文字回复和任务生成的图片或文件。手机和协同任务不支持附件。</small>
+          <div id="wechat-file-limits" hidden>
+            <div class="mail-pair">
+              <label>每次附件总大小 <small>1–100 MiB</small>
+                <input id="wechat-attachment-mb" type="number" min="1" max="100" step="1" value="16" inputmode="numeric" required>
+              </label>
+              <label>每次附件数量 <small>1–50 个</small>
+                <input id="wechat-attachment-count" type="number" min="1" max="50" step="1" value="5" inputmode="numeric" required>
+              </label>
+            </div>
+            <small>接收和发送分别计算上限，同时受微信实际限制。</small>
+            <div class="wechat-example">收到图片和文件后立即保存。后续指令可直接引用同一会话的附件。在微信中发送 <code>/new</code> 可新建会话。</div>
+          </div>
+          <div class="wechat-phone">
+            <label>授权手机 <small>可选</small>
+              <input id="wechat-serial" list="wechat-devices" placeholder="输入或选择 ADB 序列号" autocomplete="off" autocapitalize="none" spellcheck="false">
+              <datalist id="wechat-devices"></datalist>
+            </label>
+            <button type="button" id="wechat-refresh">刷新设备</button>
+          </div>
+          <small id="wechat-device-info" role="status"></small>
+          <button type="button" id="wechat-default" class="use-default" hidden>填入默认手机</button>
+        </div>
+        <div class="wechat-intro">
+          仅处理本人扫码绑定的微信与 ClawBot 的私聊，完成后自动回复文字。群聊消息会被忽略。
+          <small>直接发送任务默认操作 Windows。指定手机序列号后，可发送「手机：任务」或「协同：任务」。</small>
+        </div>
+      </fieldset>
+      <div class="wechat-controls">
+        <div class="wechat-status" role="status"><span id="wechat-status"></span><span id="wechat-result"></span></div>
+        <div id="wechat-feedback" role="alert" hidden></div>
+        <div class="wechat-actions" hidden id="wechat-actions">
+          <button id="wechat-save" type="button" class="primary">保存设置</button>
+        </div>
+      </div>
+    </div>
+  </dialog>
+  <dialog id="mail-dialog" aria-labelledby="mail-title">
+    <div class="dialog-top">
+      <h2 id="mail-title">邮件任务</h2>
+      <span id="mail-mode"></span>
+      <button type="button" class="square" id="mail-dismiss" aria-label="关闭邮件设置"><svg class="icon"><use href="#close"/></svg></button>
+    </div>
+    <form id="mail-form" autocomplete="off" novalidate>
+      <fieldset id="mail-fields" disabled>
+        <label class="mail-check mail-enable"><input type="checkbox" id="mail-enabled">自动收取并执行白名单邮件</label>
+        <div class="mail-pair">
+          <label>收件邮箱<input type="email" id="mail-address" placeholder="name@qq.com" spellcheck="false" autocapitalize="none"></label>
+          <label>邮箱授权码<input type="password" id="mail-password" autocomplete="new-password" placeholder="邮箱提供的客户端授权码"></label>
+        </div>
+        <details id="mail-servers">
+          <summary>服务器设置 · SSL</summary>
+          <div class="mail-pair">
+            <label>IMAP 收件服务器<input id="mail-host" placeholder="留空自动识别常见邮箱" spellcheck="false" autocapitalize="none"></label>
+            <label>端口<input id="mail-port" type="number" min="1" max="65535" value="993" inputmode="numeric"></label>
+          </div>
+          <div class="mail-pair">
+            <label>SMTP 发件服务器<input id="mail-smtp-host" placeholder="留空自动识别常见邮箱" spellcheck="false" autocapitalize="none"></label>
+            <label>端口<input id="mail-smtp-port" type="number" min="1" max="65535" value="465" inputmode="numeric"></label>
+          </div>
+          <small>收发共用邮箱授权码。更换账号、服务器或端口时请重新填写授权码。</small>
+        </details>
+        <label>发件人白名单 <small>每行一个完整地址，留空拒收所有任务</small>
+          <textarea id="mail-senders" rows="2" placeholder="friend@example.com" autocapitalize="none" spellcheck="false"></textarea>
+        </label>
+        <div class="mail-options">
+          <label class="mail-check"><input type="checkbox" id="mail-model" aria-describedby="mail-model-hint">允许模型执行自由文字</label>
+          <small id="mail-model-hint"></small>
+          <div id="mail-phone" hidden>
+            <div>
+              <label>授权手机 <small>可选</small>
+                <input id="mail-serial" list="mail-devices" placeholder="输入或选择 ADB 序列号" spellcheck="false" autocapitalize="none">
+                <datalist id="mail-devices"></datalist>
+              </label>
+              <button type="button" id="mail-refresh">刷新设备</button>
+            </div>
+            <small id="mail-device-info" role="status"></small>
+            <button type="button" id="mail-default" class="use-default" hidden>填入默认手机</button>
+            <small>默认操作电脑。手机任务以 <code id="mail-phone-prefix"></code> 开头，跨设备用 <code>[协同]</code> 替换 <code>[手机]</code>。</small>
+          </div>
+          <label class="mail-check"><input type="checkbox" id="mail-reply" aria-describedby="mail-reply-hint">邮件回复执行结果</label>
+          <small id="mail-reply-hint">仅向原发件地址回复状态和最终文本，结果可能含有隐私信息。</small>
+          <label class="mail-check"><input type="checkbox" id="mail-attachments" aria-describedby="mail-file-hint">接收图片和附件，回信附带任务输出文件</label>
+          <small id="mail-file-hint">仅限 Windows 模型任务的专用目录。回信可能含敏感信息。</small>
+          <div id="mail-file-limits" hidden>
+            <div class="mail-pair">
+              <label>每封附件总大小 <small>1–100 MiB</small>
+                <input id="mail-attachment-mb" type="number" min="1" max="100" step="1" value="16" inputmode="numeric" required>
+              </label>
+              <label>每封附件数量 <small>1–50 个</small>
+                <input id="mail-attachment-count" type="number" min="1" max="50" step="1" value="5" inputmode="numeric" required>
+              </label>
+            </div>
+            <small>收件与回信分别按上述上限计算。<span id="mail-encoded-size"></span>邮箱服务商可能限制整封邮件大小。</small>
+          </div>
+        </div>
+        <label>任务口令 <small id="mail-code-hint"></small>
+          <input type="password" id="mail-code" autocomplete="new-password" placeholder="8–64 位英文字母、数字、下划线或连字符">
+        </label>
+        <div class="mail-example">
+          邮件主题示例 <code id="mail-subject"></code>
+          <small id="mail-body-hint"></small>
+        </div>
+      </fieldset>
+      <div class="mail-controls">
+        <div class="mail-status" role="status"><span id="mail-status">正在读取设置…</span><span id="mail-result"></span></div>
+        <div id="mail-feedback" role="alert" hidden></div>
+        <div class="mail-actions">
+          <button type="button" id="mail-test" disabled>测试连接</button>
+          <button type="submit" class="primary" id="mail-save" disabled>保存设置</button>
+        </div>
+      </div>
+    </form>
+  </dialog>
+  <dialog id="model-dialog" aria-labelledby="model-title">
+    <div class="dialog-top">
+      <h2 id="model-title">模型配置</h2>
+      <span id="model-mode"></span>
+      <button type="button" class="square" id="model-dismiss" aria-label="关闭模型配置"><svg class="icon"><use href="#close"/></svg></button>
+    </div>
+    <form id="model-form" autocomplete="off">
+      <fieldset id="model-fields" disabled>
+        <div id="model-info"></div>
+        <label>接口基础地址
+          <input id="model-url" type="url" placeholder="https://api.example.com/v1" autocomplete="off" autocapitalize="none" spellcheck="false" required>
+          <small>请使用兼容 OpenAI 的视觉模型接口。地址中不要包含密钥或 /chat/completions。</small>
+        </label>
+        <label>模型名称
+          <input id="model-id" placeholder="填写服务商提供的模型 ID" autocomplete="off" autocapitalize="none" spellcheck="false" required>
+        </label>
+        <div>
+          <label>API 密钥
+            <input id="model-token" type="password" autocomplete="new-password" aria-describedby="model-token-hint">
+          </label>
+          <small id="model-token-hint"></small>
+          <label class="model-check" id="model-clear-row" hidden>
+            <input type="checkbox" id="model-clear">保存时清除已存的本机模型密钥
+          </label>
+        </div>
+        <div>
+          <label class="model-check"><input type="checkbox" id="model-reasoning">保存模型返回的思考文本</label>
+          <small>模型返回思考文本时，可在会话记录中按需展开，也可在「工作站设置」中开启「悬浮条上方预览模型思考」。关闭保存后，新任务不再预览或保存思考文本，已有记录保留。</small>
+        </div>
+        <div class="notice">模型任务会将所选设备的画面和指令发送给服务商，并可实际操作设备。按 Esc 可中断任务。</div>
+      </fieldset>
+      <div class="model-controls">
+        <div class="model-test-hint">测试使用当前填写的配置，只发送合成测试图，不截屏、不保存配置，可能产生调用费用。</div>
+        <div id="model-feedback" role="status" aria-live="polite"></div>
+        <div class="model-actions">
+          <button type="button" id="model-test" disabled>测试模型</button>
+          <button type="submit" class="primary" id="model-save" disabled>保存配置</button>
+        </div>
+      </div>
+    </form>
   </dialog>
   <div id="toast" role="status" hidden></div>
 </body>

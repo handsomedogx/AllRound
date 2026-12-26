@@ -1,5 +1,6 @@
 """Observe the user's OpenAI-compatible provider without changing the action stream."""
 
+import asyncio
 import json
 import logging
 import re
@@ -11,6 +12,7 @@ from typing import Any
 import httpx
 from skydive_agent.llm.client import UnifiedDualModeLLM
 
+from .operation import DetailReporter, exchange
 from .preview import ModelPreviewCallback
 
 ModelCallback = Callable[[str, str | None], None]
@@ -78,8 +80,26 @@ def _counts(usage: dict) -> list[str]:
     return [f"{label} {value}" for label, value in fields if type(value) is int and 0 <= value < 10**12]
 
 
+def _request_text(body: dict) -> str:
+    """Snapshot just model and message text, excluding headers, reasoning and media."""
+    lines = [f"模型  {body.get('model', '')}"]
+    for item in body.get("messages") or ():
+        if not isinstance(item, dict):
+            continue
+        content = item.get("content")
+        if isinstance(content, list):
+            content = "\n".join(
+                part["text"] if part.get("type") in ("text", "input_text")
+                and isinstance(part.get("text"), str) else "[图片或附件已省略]"
+                for part in content if isinstance(part, dict)
+            )
+        if isinstance(content, str):
+            lines.append(f"[{item.get('role', '')}]\n{content}")
+    return "\n\n".join(lines)
+
+
 class _Call:
-    """Keep only the provider's explicit text field and numeric usage counters."""
+    """Observe explicit provider reasoning and normal text on separate channels."""
 
     def __init__(
         self, number: int, stage: str, capture: bool, token: str, preview: ModelPreviewCallback | None
@@ -96,6 +116,9 @@ class _Call:
         self.size = 0
         self.truncated = False
         self.has_choice = False
+        self.request_text = ""
+        self.output = []
+        self.output_size = 0
 
     def notify(self, state: str):
         if self.preview is not None:
@@ -124,9 +147,15 @@ class _Call:
             return
         self.has_choice = True
         message = choices[0].get("delta") or choices[0].get("message")
-        if not self.capture or not isinstance(message, dict):
+        if not isinstance(message, dict):
             return
-        # Never use content, raw packets, arguments, previous prompts or images.
+        if self.request_text and isinstance(content := message.get("content"), str):
+            if self.output_size < _LIMIT * 2:
+                self.output.append(content[:_LIMIT * 2 - self.output_size])
+            self.output_size += len(content)
+        if not self.capture:
+            return
+        # Only explicit reasoning fields may enter the preview and reasoning panel.
         for key in _FIELDS:
             part = message.get(key)
             if isinstance(part, str) and part:
@@ -148,7 +177,14 @@ class _Call:
         if not text:
             summary.append("接口未返回思考文本" if self.capture else "未保存思考文本")
         try:
-            record(" · ".join(summary), text or None)
+            if isinstance(record, DetailReporter):
+                output = "".join(self.output)
+                if self.output_size > _LIMIT * 2:
+                    output += "\n[响应过长，已截断]"
+                detail = exchange(self.request_text, output or None, token=self.filter.token)
+                record(" · ".join(summary), text or None, detail=detail)
+            else:
+                record(" · ".join(summary), text or None)
         except Exception:  # noqa: BLE001 - storage failure must never repeat a real desktop action
             log.warning("Failed to store provider metrics for %s", self.stage)
 
@@ -255,9 +291,11 @@ class ObservedHTTP:
         return getattr(self.client, name)
 
     @contextmanager
-    def _observe(self, label):
+    def _observe(self, label, body):
         self.count += 1
         call = _Call(self.count, label, self.capture, self.token, self.preview)
+        if isinstance(self.callback, DetailReporter) and isinstance(body, dict):
+            call.request_text = _request_text(body)
         call.notify("start")
         try:
             yield call
@@ -269,7 +307,7 @@ class ObservedHTTP:
 
     @asynccontextmanager
     async def stream(self, method, url, **kwargs):
-        with self._observe("动作生成") as call:
+        with self._observe("动作生成", kwargs.get("json")) as call:
             async with self.client.stream(method, url, **kwargs) as response:
                 yield _Stream(response, call) if response.is_success else response
 
@@ -278,7 +316,7 @@ class ObservedHTTP:
         body = kwargs.get("json", {})
         if body.get("max_tokens") == 1 or not body.get("response_format"):
             return await self.client.post(url, **kwargs)
-        with self._observe("结果复核") as call:
+        with self._observe("结果复核", body) as call:
             if self.preview is not None:
                 stream_options = {**(body.get("stream_options") or {}), "include_usage": True}
                 options = {**kwargs, "json": {**body, "stream": True, "stream_options": stream_options}}
@@ -298,12 +336,22 @@ class ObservedHTTP:
 
 @asynccontextmanager
 async def model_for_task(
-    config, record: ModelCallback | None, capture: bool, preview: ModelPreviewCallback | None = None
+    config,
+    record: ModelCallback | None,
+    capture: bool,
+    preview: ModelPreviewCallback | None = None,
+    *,
+    require_client: bool = False,
 ):
     """Inject a task-local HTTP client through MiniSkydive's supported constructor."""
-    if record is None and not (capture and preview is not None):
+    if not require_client and record is None and not (capture and preview is not None):
         yield None  # SkyDiveRuntime supplies and owns its default client.
         return
-    async with httpx.AsyncClient(timeout=httpx.Timeout(config.timeout_s, connect=10.0)) as client:
+    # Loading the Windows trust store can take seconds. Keep status, cancellation
+    # and device switching responsive while constructing the task-local client.
+    client = await asyncio.to_thread(
+        httpx.AsyncClient, timeout=httpx.Timeout(config.timeout_s, connect=10.0), trust_env=False,
+    )
+    async with client:
         observer = ObservedHTTP(client, record, config.api_key_value, capture, preview)
         yield UnifiedDualModeLLM(config, http_client=observer)

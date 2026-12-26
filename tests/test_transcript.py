@@ -1,5 +1,6 @@
 """Exercise the real Tk canvas off-screen, with synthetic data and no live service."""
 
+import gc
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -23,6 +24,14 @@ def _turn(index, status="completed"):
             {"kind": "action", "message": "执行测试", "created_at": "2026-12-25T19:30:02+00:00"},
         ],
     }
+
+
+@pytest.fixture(scope="module", autouse=True)
+def release_tk_on_owner_thread():
+    yield
+    # Run after pytest releases the module's cached tk_root fixture. A later
+    # TestClient thread must never be the one finalizing cyclic Tk objects.
+    gc.collect()
 
 
 @pytest.fixture(scope="module")
@@ -60,6 +69,7 @@ def chat(request, tk_root):
         root.configure(bg=owner.p["win_bg"])
         owner.earlier = Mock()
         owner.load_reasoning = Mock()
+        owner.load_detail = Mock()
         log = Transcript(root, owner, on_cancel=Mock(), on_retry=Mock(), on_earlier=owner.earlier)
         root.deiconify()
         root.update()
@@ -170,8 +180,8 @@ def _model_turn():
     return task
 
 
-def _click_detail(chat, event_id):
-    button = chat.rows["7"].buttons["7", event_id]
+def _click_detail(chat, event_id, field="reasoning"):
+    button = chat.rows["7"].buttons["7", event_id, field]
     button.event_generate("<ButtonRelease-1>")
     chat.canvas.update()
 
@@ -183,8 +193,8 @@ def test_model_details_are_opt_in_per_event_and_render_as_plain_text(chat):
     _render(chat, [task])
     chat.owner.load_reasoning.assert_not_called()
     buttons = chat.rows["7"].buttons
-    assert [key for key in buttons if isinstance(key, tuple)] == [("7", 1), ("7", 2)]
-    assert buttons["7", 1]["text"] == "展开思考"
+    assert [key for key in buttons if isinstance(key, tuple)] == [("7", 1, "reasoning"), ("7", 2, "reasoning")]
+    assert buttons["7", 1, "reasoning"]["text"] == "展开思考"
     _click_detail(chat, 1)
     _click_detail(chat, 2)
     first, second = chat.owner.load_reasoning.call_args_list
@@ -196,10 +206,10 @@ def test_model_details_are_opt_in_per_event_and_render_as_plain_text(chat):
     items = _render(chat, [task])
     assert marker in items and "标记 B" in items
     assert chat.turns == [task] and chat.rows["7"].task == task
-    assert chat.rows["7"].buttons["7", 2]["text"] == "收起思考"
+    assert chat.rows["7"].buttons["7", 2, "reasoning"]["text"] == "收起思考"
     _click_detail(chat, 1)
     assert marker not in _render(chat, [task])
-    assert list(chat._details) == [("7", 2)]
+    assert list(chat._details) == [("7", 2, "reasoning")]
     chat._fold(chat.rows["7"])
     assert "标记 B" not in _render(chat, [task])
     assert not chat._details
@@ -228,7 +238,7 @@ def test_old_callbacks_cannot_reopen_or_cross_conversations(chat):
     failed[3]("模拟错误标记")
     items = _render(chat, [task])
     assert "模拟错误标记" not in items and task["result"] in items
-    assert chat._details["7", 1].failed
+    assert chat._details["7", 1, "reasoning"].failed
     _click_detail(chat, 2)
     after_close = chat.owner.load_reasoning.call_args.args
     chat.frame.destroy()
@@ -252,4 +262,60 @@ def test_long_model_detail_scroll_and_disappearing_field(chat):
     assert c.yview()[1] == 1
     task["events"][0]["has_reasoning"] = False
     assert marker not in _render(chat, [task])
+    assert not chat._details
+
+
+def test_operation_detail_is_separate_from_model_reasoning(chat):
+    task = _model_turn()
+    task["events"][0]["has_detail"] = True
+    task["events"].extend([
+        {"id": 4, "kind": "action", "message": "点击", "has_detail": True},
+        {"id": 5, "kind": "success", "message": "旧记录"},
+        {"id": 6, "kind": "action", "message": "无详情", "has_detail": 1},
+        {"kind": "action", "message": "无编号", "has_detail": True},
+    ])
+    _render(chat, [task])
+    chat.owner.load_detail.assert_not_called()
+    chat.owner.load_reasoning.assert_not_called()
+    buttons = chat.rows["7"].buttons
+    assert [k for k in buttons if k[-1] == "detail"] == [("7", 1, "detail"), ("7", 4, "detail")]
+    assert buttons["7", 1, "detail"]["text"] == "查看详情"
+    _click_detail(chat, 1, "detail")
+    _click_detail(chat, 1, "reasoning")
+    received = chat.owner.load_detail.call_args.args
+    assert received[:2] == ("7", 1)
+    marker = "发送内容\n<test>问题</test>\n返回内容\n[示例]"
+    chat.owner.load_reasoning.call_args.args[2]("独立思考")
+    received[2](marker)
+    items = _render(chat, [task])
+    assert marker in items and "独立思考" in items
+    assert chat.turns == [task] and chat.rows["7"].task == task
+    assert chat.rows["7"].buttons["7", 1, "detail"]["text"] == "收起详情"
+    _click_detail(chat, 1, "detail")
+    items = _render(chat, [task])
+    assert marker not in items and "独立思考" in items
+    _click_detail(chat, 4, "detail")
+    pending = chat.owner.load_detail.call_args.args
+    assert pending[:2] == ("7", 4)
+    chat._fold(chat.rows["7"])
+    pending[2]("延迟返回")
+    assert "延迟返回" not in _render(chat, [task])
+    assert not chat._details
+
+
+def test_operation_details_discarded_on_navigation_or_removed_event(chat):
+    task = _turn(7)
+    task["events"][0].update(id=1, has_detail=True)
+    _render(chat, [task])
+    _click_detail(chat, 1, "detail")
+    stale = chat.owner.load_detail.call_args.args
+    _render(chat, [task], reset=True)
+    _click_detail(chat, 1, "detail")
+    current = chat.owner.load_detail.call_args.args
+    stale[2]("旧结果")
+    current[2]("新结果")
+    items = _render(chat, [task])
+    assert "新结果" in items and "旧结果" not in items
+    task["events"][0].pop("has_detail")
+    assert "新结果" not in _render(chat, [task])
     assert not chat._details

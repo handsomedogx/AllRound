@@ -16,7 +16,8 @@ UPSTREAM = ROOT.parent / "MiniSkydive" / "src"
 sys.dont_write_bytecode = True
 sys.path[:0] = [str(ROOT / "src"), str(UPSTREAM), str(UPSTREAM.parent)]
 
-from allround.config import BASE_URL, HOST, PORT, Settings  # noqa: E402
+from allround.config import BASE_URL, HOST, PORT, ModelNotConfigured, Settings  # noqa: E402
+from allround.workstation import BarPreference  # noqa: E402
 
 
 def serve(settings: Settings) -> None:
@@ -33,7 +34,10 @@ def serve(settings: Settings) -> None:
             listener.bind((HOST, PORT))
         except OSError as exc:
             raise RuntimeError(f"无法绑定本机端口 {PORT}，请检查是否有其他服务正在使用。") from exc
-        app = create_app(settings, shutdown=shutdown)
+        app = create_app(
+            settings, shutdown=shutdown,
+            show_bar=(lambda: show_companion(settings)) if os.name == "nt" else None,
+        )
         server = uvicorn.Server(
             uvicorn.Config(
                 app,
@@ -135,6 +139,8 @@ def run_bar() -> None:
         state = status()
         if not state or "active_task" not in state:
             raise RuntimeError("请重启工作站以加载支持悬浮条的服务。")
+        if state.get("bar_enabled") is False:
+            return
         FloatingBar(state).run()
 
 
@@ -166,10 +172,21 @@ def start(settings: Settings, current: dict | None, show_ui: bool, web: bool = F
     if not current or not current.get("ready") or current["mode"] != settings.mode:
         raise RuntimeError("服务未能就绪，请查看 data/server.log。")
     print(f"AllRound ({settings.mode})   {BASE_URL}")
-    if show_ui and os.name == "nt":
+    if show_ui and os.name == "nt" and BarPreference.load(settings.data_root).bar_enabled:
         show_companion(settings)
-    if web or (show_ui and os.name != "nt"):
+    if show_ui and (web or os.name != "nt"):
         webbrowser.open(BASE_URL)
+
+
+def open_settings_page(section: str, *, show_ui: bool = True) -> None:
+    # Reuse the active mode, even if a job is running. On first launch use local mode.
+    if not status():
+        start(Settings.load(False), None, show_ui=False)
+    title = {"model": "模型配置", "settings": "工作站设置", "": "Web 控制台"}[section]
+    url = BASE_URL + "/" + ("#" + section if section else "")
+    print(f"{title}   {url}")
+    if show_ui:
+        webbrowser.open(url)
 
 
 def main() -> None:
@@ -177,12 +194,17 @@ def main() -> None:
     parser.add_argument(
         "action", nargs="?", choices=["start", "serve", "stop", "status", "bar"], default="start"
     )
-    parser.add_argument("--live", action="store_true", help="使用 .env 中的视觉模型，允许真实桌面控制")
+    parser.add_argument("--live", action="store_true", help="使用已保存的视觉模型，允许真实桌面控制")
+    page = parser.add_mutually_exclusive_group()
+    page.add_argument("--configure", action="store_true", help="打开本机模型配置窗口")
+    page.add_argument("--settings", action="store_true", help="打开工作站设置和手机管理")
+    page.add_argument("--console", action="store_true", help="打开当前工作站的 Web 控制台")
     parser.add_argument("--no-ui", "--no-browser", action="store_true", help="仅启动后台服务")
     parser.add_argument("--web", action="store_true", help="同时打开会话历史网页")
     args = parser.parse_args()
     if args.action == "bar":
-        run_bar()
+        if not args.no_ui:
+            run_bar()
         return
     if args.action == "status":
         print(json.dumps(status() or {"ready": False}, ensure_ascii=False, indent=2))
@@ -195,7 +217,17 @@ def main() -> None:
         return
     if not (UPSTREAM / "skydive_agent" / "agent" / "runtime.py").is_file():
         raise RuntimeError("请将 MiniSkydive 源码目录放在 AllRound 旁边。")
-    settings = Settings.load(args.live)
+    if args.action == "start" and (args.configure or args.settings or args.console):
+        section = "model" if args.configure else "settings" if args.settings else ""
+        open_settings_page(section, show_ui=not args.no_ui)
+        return
+    try:
+        settings = Settings.load(args.live)
+    except ModelNotConfigured:
+        if args.action != "start" or args.no_ui:
+            raise
+        open_settings_page("model")
+        return
     if args.action == "serve":
         serve(settings)
     else:

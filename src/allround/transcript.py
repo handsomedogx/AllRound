@@ -8,7 +8,7 @@ from functools import partial
 from PIL import ImageTk
 from windows import ui_theme as theme
 
-from .status import STATES, local_time
+from .status import STATES, Target, local_time
 
 _ICONS = {
     "queued": "history",
@@ -48,12 +48,13 @@ class _Detail:
     failed: bool = False
 
 
-def _has_detail(event):
-    return (
-        event.get("kind") == "model"
-        and event.get("has_reasoning") is True
-        and event.get("id") is not None
-    )
+def _detail_keys(task_id, event):
+    if event.get("id") is None:
+        return
+    if event.get("has_detail") is True:
+        yield task_id, event["id"], "detail"
+    if event.get("kind") == "model" and event.get("has_reasoning") is True:
+        yield task_id, event["id"], "reasoning"
 
 
 @dataclass
@@ -80,8 +81,8 @@ class Transcript:
         self.turns = []
         self.rows = {}
         self._expanded = {}
-        # Explicit provider details never become part of a task or conversation snapshot.
-        self._details: dict[tuple[str, int], _Detail] = {}
+        # Explicitly opened text never becomes part of a task or conversation snapshot.
+        self._details: dict[tuple[str, int, str], _Detail] = {}
         self._width = self._height = self._extent = 0
         self._pending = None
         self._reset = self._has_more = self._toggle = False
@@ -140,7 +141,7 @@ class Transcript:
             self._reset = True
         elif self._details:
             available = {
-                (t["id"], e["id"]) for t in turns for e in t.get("events", ()) if _has_detail(e)
+                key for t in turns for e in t.get("events", ()) for key in _detail_keys(t["id"], e)
             }
             for key in self._details.keys() - available:
                 del self._details[key]
@@ -303,7 +304,7 @@ class Transcript:
             self._schedule()
 
     def _toggle_detail(self, key):
-        task_id, event_id = key
+        task_id, event_id, field = key
         if key in self._details:
             del self._details[key]
             self._refresh_detail(task_id)
@@ -316,13 +317,14 @@ class Transcript:
             # A re-open of the same event starts a distinct request.
             if self._details.get(key) is not pending:
                 return
-            if failed or not value.strip():
+            if failed or not isinstance(value, str) or not value.strip():
                 self._details[key] = _Detail("无法读取这条记录，请收起后重试。", failed=True)
             else:
                 self._details[key] = _Detail(value)
             self._refresh_detail(task_id)
 
-        self.owner.load_reasoning(task_id, event_id, loaded, partial(loaded, failed=True))
+        load = self.owner.load_detail if field == "detail" else self.owner.load_reasoning
+        load(task_id, event_id, loaded, partial(loaded, failed=True))
 
     def _button(self, row, x, y, label, command, *, kind="link", anchor="e", key=None):
         key = key if key is not None else label
@@ -374,7 +376,8 @@ class Transcript:
             fill=theme.blend_hex(p["blue"], c["bg"], 0.14),
         )
         c.tag_lower(bubble, text)
-        self._text(row, right, b + sp(4), local_time(task.get("created_at")), 11, "muted", anchor="ne")
+        receipt = Target.from_record(task).label + "  ·  " + local_time(task.get("created_at"))
+        self._text(row, right, b + sp(4), receipt, 11, "muted", anchor="ne")
         y = b + sp(39)
         c.create_image(left, y, anchor="w", image=self._logo, tags=row.tag)
         left += sp(31)
@@ -437,8 +440,9 @@ class Transcript:
                 )
                 self._text(row, right, y, local_time(event.get("created_at")), 11, "muted", anchor="ne")
                 bottom = max(y + sp(17), c.bbox(text)[3]) + sp(9)
-                if _has_detail(event):
-                    bottom = self._model_detail(row, event["id"], x + sp(59), right, bottom)
+                keys = list(_detail_keys(row.task["id"], event))
+                if keys:
+                    bottom = self._event_details(row, keys, x + sp(59), right, bottom)
                 center = x + sp(5)
                 if i + 1 < len(events):
                     c.create_line(
@@ -456,22 +460,30 @@ class Transcript:
                 y = bottom
         return y
 
-    def _model_detail(self, row, event_id, x, right, y):
-        key = (row.task["id"], event_id)
-        detail = self._details.get(key)
+    def _event_details(self, row, keys, x, right, y):
+        sp = self.sp
+        cursor = x - sp(5)
+        for key in keys:
+            opened = key in self._details
+            if key[2] == "detail":
+                label = "收起详情" if opened else "查看详情"
+            else:
+                label = "收起思考" if opened else "展开思考"
+            cursor += self._button(
+                row, cursor, y - sp(6), label, partial(self._toggle_detail, key), anchor="nw", key=key
+            ) + sp(6)
+        y += sp(21)
+        for key in keys:
+            if key in self._details:
+                if len(keys) > 1:
+                    title = "操作详情" if key[2] == "detail" else "模型思考"
+                    self._text(row, x, y, title, 12, "muted", bold=True)
+                    y += sp(20)
+                y = self._excerpt(row, self._details[key], x, right, y)
+        return y
+
+    def _excerpt(self, row, detail, x, right, y):
         sp, c = self.sp, self.canvas
-        self._button(
-            row,
-            x - sp(5),
-            y - sp(6),
-            "收起思考" if detail else "展开思考",
-            partial(self._toggle_detail, key),
-            anchor="nw",
-            key=key,
-        )
-        if not detail:
-            return y + sp(21)
-        y += sp(20)
         text = self._text(
             row,
             x + sp(12),

@@ -9,7 +9,7 @@ from urllib.parse import urlencode
 from windows import ui_theme
 from windows.ui_components import _photo
 
-from .status import STATES, duration, local_time, progress_message, state_of, terminal
+from .status import STATES, Target, duration, local_time, progress_message, state_of, terminal
 from .transcript import Transcript
 
 
@@ -162,7 +162,8 @@ class ConversationList:
                 self.images[selected] = _photo(ui_theme.rounded(w, self.height - sp(4), sp(12), color))
             c.create_image(0, y + sp(2), anchor="nw", image=self.images[selected], tags=tag)
         x = sp(13)
-        text = _clip(row["title"], self.title_font.measure, w - 2 * x)
+        title = f"{Target.from_record(row).label}  ·  {row['title']}"
+        text = _clip(title, self.title_font.measure, w - 2 * x)
         c.create_text(
             x,
             y + sp(20),
@@ -203,6 +204,7 @@ class HistoryWindow:
         self.p, self.sp, self.tk = owner.p, owner._sp, owner.tk
         self.snapshot = owner.snapshot
         self.selected = None
+        self.target = owner.target
         self.drafts = {}
         self.turns = []
         self.title = ""
@@ -292,7 +294,7 @@ class HistoryWindow:
         footer = o._frame(side)
         footer.pack(side="bottom", fill="x", padx=sp(16), pady=(sp(8), sp(15)))
         o._rule(footer)
-        o._label(footer, "Windows 工作站", 13, bold=True).pack(anchor="w", pady=(sp(12), sp(4)))
+        o._label(footer, "AllRound 工作站", 13, bold=True).pack(anchor="w", pady=(sp(12), sp(4)))
         o._label(footer, _single(o.model or "内置指令")[:27], 12, color="secondary", anchor="w").pack(
             fill="x"
         )
@@ -368,12 +370,12 @@ class HistoryWindow:
         if self.entry.focus_get() == self.entry or self.entry.compare("end-1c", ">", "1.0"):
             self._hint.place_forget()
         else:
-            self._hint.configure(text="继续这段会话…" if self.selected else "输入要在电脑上完成的任务…")
+            self._hint.configure(text="继续这段会话…" if self.selected else "输入要完成的任务…")
             self._hint.place(x=self.sp(2), y=self.sp(1))
 
     def _notice(self, text=""):
         help_text = (
-            "自由文字任务会将桌面截图发给模型。按 Esc 可停止当前操作。"
+            (self.target or Target()).notice + "按 Esc 可停止。"
             if self.mode == "live"
             else "本地模式支持内置指令。"
         )
@@ -381,6 +383,8 @@ class HistoryWindow:
 
     def _set_heading(self):
         title = self.title or ("正在读取…" if self.selected else "新会话")
+        if self.target:
+            title = f"{self.target.description}  ·  {title}"
         self.heading.configure(text=_clip(title, self.heading_font.measure, self.heading.winfo_width()))
 
     def _status(self):
@@ -398,10 +402,12 @@ class HistoryWindow:
         elif active:
             detail = duration(active.get("started_at")) + "  ·  " + progress_message(active)
         elif state == "queued":
-            detail = "正在等待桌面可用"
+            detail = "正在等待设备可用"
         elif finished:
             title = "最近任务 · " + title
             detail = local_time(finished["finished_at"]) + "  ·  " + finished["text"]
+        if target and state not in ("offline", "queued"):
+            detail = Target.from_record(target).label + "  ·  " + detail
         if waiting:
             title += f" · {waiting} 排队"
         self.status_label.configure(text="●  " + title, fg=self.p[color])
@@ -483,11 +489,15 @@ class HistoryWindow:
         if self.selected == cid and not force:
             return
         self._turn_seq += 1
-        self.drafts[self.selected] = self.entry.get("1.0", "end-1c")
+        self.drafts[self.selected or self.target] = self.entry.get("1.0", "end-1c")
         self.selected = cid
-        self.title = next((r["title"] for r in self.list.rows if r["id"] == cid), "")
+        row = next((r for r in self.list.rows if r["id"] == cid), None)
+        self.title = row["title"] if row else ""
+        self.target = Target.from_record(row) if row else None
+        if not cid:
+            self.target = self.owner.target
         self.entry.delete("1.0", "end")
-        self.entry.insert("1.0", self.drafts.get(cid, ""))
+        self.entry.insert("1.0", self.drafts.get(cid or self.target, ""))
         self.entry.edit_reset()
         self._placeholder()
         self.turns = []
@@ -555,6 +565,9 @@ class HistoryWindow:
                     self.turns = _merge_history(self.turns, fresh)
             for turn in self.turns:
                 turn["stopping"] = self.snapshot.get("stopping_id") == turn["id"]
+            if self.turns and self.target != Target.from_record(self.turns[-1]):
+                self.target = Target.from_record(self.turns[-1])
+                self._notice()
             self.title = data.get("title") or self.title or (self.turns[0]["text"] if self.turns else "")
             if cid == self.owner.conversation and self.title and self.title != self.owner.title:
                 self.owner._select_chat(cid, self.title)
@@ -592,33 +605,42 @@ class HistoryWindow:
         if not text or len(text) > 2000:
             self._notice("请输入 1 至 2000 字的任务。")
             return "break"
-        cid = self.selected
+        cid, target = self.selected, self.target
+        if not target:
+            self._notice("正在读取会话的控制设备，请稍后再试。")
+            return "break"
 
         def sent(task):
-            if self.selected != cid:
+            if self.selected != cid or self.target != target:
                 return
             if self.entry.get("1.0", "end-1c").strip() == text:
                 self.entry.delete("1.0", "end")
-            self.owner._select_chat(task["conversation_id"], self.title or text)
+            if self.owner.target == target and not self.owner._draft.get().strip():
+                self.owner._select_chat(task["conversation_id"], self.title or text, target)
             if cid:
                 self.refresh()
             else:
                 self._clear_filter()
                 self.select(task["conversation_id"])
 
-        self._post("/api/tasks", {"text": text, "conversation_id": cid}, sent)
+        self._post("/api/tasks", target.submission(text, cid), sent)
         return "break"
 
     def continue_on_bar(self):
         draft = self.entry.get("1.0", "end-1c")
-        if draft and self.owner._draft.get().strip() and self.owner._draft.get() != draft:
+        if not self.target:
+            self._notice("正在读取会话的控制设备，请稍后再试。")
+            return
+        if self.owner._draft.get().strip() and (
+            self.target != self.owner.target or (draft and self.owner._draft.get() != draft)
+        ):
             self._notice("悬浮条已有草稿，请先处理后再转移输入。")
             return
-        self.owner._select_chat(self.selected, self.title)
+        self.owner._select_chat(self.selected, self.title, self.target)
         if draft:
             self.owner._draft.set(draft)
             self.entry.delete("1.0", "end")
-            self.drafts.pop(self.selected, None)
+            self.drafts.pop(self.selected or self.target, None)
         self.thread.clear_details()
         self.win.withdraw()
         self.owner.entry.focus_force()

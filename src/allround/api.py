@@ -1,10 +1,12 @@
-"""Loopback-only console for one Windows desktop and one durable queue."""
+"""Loopback-only console for Windows and Android with one durable queue."""
 
+import asyncio
 import json
 import re
 import time
 from collections.abc import Callable
 from contextlib import asynccontextmanager
+from dataclasses import asdict, replace
 from pathlib import Path
 
 from starlette.applications import Starlette
@@ -14,10 +16,17 @@ from starlette.responses import FileResponse, JSONResponse, Response, StreamingR
 from starlette.routing import Route
 
 from . import __version__
-from .config import HOST, PORT, Settings
-from .engine import LOCAL_TASKS, SAFE_APPS, WindowsEngine
-from .tasks import TaskStore
+from .config import HOST, PORT, ModelConfig, Settings
+from .engine import LOCAL_TASKS, SAFE_APPS, WindowsEngine, test_model_connection
+from .mail_imap import MailError
+from .mail_service import MailService
+from .phone_registry import PhoneRegistry
+from .scheduler import Scheduler
+from .tasks import ConversationsBusy, TaskStore
+from .wechat_client import WeChatError
+from .wechat_service import WeChatService
 from .worker import Worker
+from .workstation import BarPreference, PreviewPreference
 
 WEB = Path(__file__).with_name("dashboard")
 ALLOWED_HOSTS = {f"{HOST}:{PORT}", f"localhost:{PORT}"}
@@ -107,8 +116,13 @@ def create_app(
     settings: Settings,
     shutdown: Callable[[], None] | None = None,
     engine: WindowsEngine | None = None,
+    show_bar: Callable[[], None] | None = None,
 ) -> Starlette:
-    preview_available = settings.live and settings.record_reasoning
+    model_test = asyncio.Lock()
+    bar_change = asyncio.Lock()
+    bar = BarPreference.load(settings.data_root)
+    preview = PreviewPreference.load(settings.data_root)
+    registry = PhoneRegistry(settings.data_root)
     engine = engine or WindowsEngine(
         live=settings.live,
         data_dir=settings.data_dir,
@@ -121,38 +135,71 @@ def create_app(
     @asynccontextmanager
     async def lifespan(app):
         store = TaskStore(settings.data_dir / "tasks.sqlite3")
-        worker = Worker(store, engine, settings.timeout_s, preview_enabled=preview_available)
+        worker = Worker(
+            store, engine, settings.timeout_s,
+            preview_enabled=settings.live and settings.record_reasoning, desktop_only=not settings.live,
+        )
         app.state.worker = worker
+        scheduler = app.state.scheduler = Scheduler(worker, live=settings.live)
         app.state.started = time.monotonic()
+        mail = app.state.mail = MailService(settings, worker)
+        wechat = app.state.wechat = WeChatService(settings, worker) if settings.live else None
         try:
             worker.start()
+            scheduler.start()
+            mail.start()
+            if wechat:
+                wechat.start()
             yield
         finally:
             try:
+                await scheduler.close()
+                if wechat:
+                    await wechat.close()
+                await mail.close()
                 await worker.close()
             finally:
                 store.close()
 
     async def status(request):
+        selected_id = request.query_params.get("conversation_id")
+        if selected_id is not None and not re.fullmatch("[0-9a-f]{32}", selected_id):
+            return problem("无效的会话编号。", 400)
         worker = request.app.state.worker
         active = worker.store.active_task()
         if active:
             active["events"] = worker.store.events(active["id"])
             active["stopping"] = worker.stopping_id == active["id"]
-        latest = worker.store.list_recent(1)
-        if latest:
-            latest[0]["title"] = worker.store.conversation_title(latest[0]["conversation_id"])
-            if active:
-                active["title"] = latest[0]["title"]
+        recent = worker.store.list_recent(1)
+        latest = recent[0] if recent else None
+        finished = worker.store.last_finished_task()
+        # Share metadata lookups across status cards and the bar's current selection.
+        ids = {task["conversation_id"] for task in (active, latest, finished) if task}
+        if selected_id:
+            ids.add(selected_id)
+        info = {cid: worker.store.conversation_info(cid) for cid in ids}
+        for task in (active, latest, finished):
+            if task and (meta := info[task["conversation_id"]]):
+                task["archived"] = meta["archived"]
+                task["title"] = meta["title"]
+        selected = None
+        if selected_id:
+            meta = info[selected_id]
+            selected = (
+                {"id": selected_id, "title": meta["title"], "archived": meta["archived"]}
+                if meta else {"id": selected_id, "missing": True}
+            )
         ready = worker.ready
-        detail = "已启用模型和桌面操作" if settings.live else "内置指令可用"
+        detail = "已启用模型，可选择 Windows、手机或协同" if settings.live else "内置指令可用"
         return JSONResponse(
             {
                 "app": "AllRound",
                 "app_version": __version__,
                 "mode": settings.mode,
-                "preview_available": preview_available,
-                "device": "windows",
+                "bar_enabled": bar.bar_enabled,
+                "preview_enabled": preview.preview_enabled,
+                "preview_available": worker.preview is not None,
+                "device": active["target"] if active else "windows",
                 "engine": "MiniSkydive",
                 "version": engine.version,
                 "model": settings.model or None,
@@ -163,10 +210,182 @@ def create_app(
                 "queue": worker.store.counts(),
                 "active_task": active,
                 "stopping_id": worker.stopping_id,
-                "latest_task": latest[0] if latest else None,
-                "last_finished_task": worker.store.last_finished_task(),
+                "latest_task": latest,
+                "last_finished_task": finished,
+                "selected_conversation": selected,
             }
         )
+
+    async def model_settings(request: Request):
+        nonlocal settings
+        if error := console_error(request, settings.mode):
+            return error
+        worker = request.app.state.worker
+        if not worker.ready:
+            return problem("服务正在停止。", 503)
+        try:
+            warning = ""
+            if settings.live:
+                profile = ModelConfig(settings.base_url, settings.model, settings.token, settings.record_reasoning)
+            else:
+                try:
+                    profile = ModelConfig.load(settings.data_root)
+                except (OSError, ValueError):
+                    profile = ModelConfig()
+                    warning = "无法读取原模型配置。请检查 Windows 账号，重新填写并保存会覆盖原配置。"
+            if request.method in ("GET", "HEAD"):
+                public = profile.public(settings.mode)
+                if warning:
+                    public["warning"] = warning
+                return JSONResponse(public)
+            edited = profile.edit(request.state.payload)
+            if request.url.path.endswith("/test"):
+                if model_test.locked():
+                    return problem("已有模型连接测试正在进行。", 409)
+                async with model_test:
+                    message = await test_model_connection(
+                        base_url=edited.base_url, model=edited.model, token=edited.token
+                    )
+                return JSONResponse({"message": message})
+            # No await between the busy check and applying the profile to the next job.
+            if settings.live and worker.busy:
+                return problem("仍有运行或排队中的任务，请等待队列空闲后再保存模型配置。", 409)
+            edited.save(settings.data_root)
+            if settings.live:
+                engine.configure_model(**asdict(edited))
+                settings = replace(settings, **asdict(edited))
+                worker.set_preview(edited.record_reasoning)
+            return JSONResponse(edited.public(settings.mode))
+        except ValueError as exc:
+            return problem(str(exc), 400)
+        except OSError:
+            return problem("无法读写模型配置，请检查 Windows 用户和数据目录。", 500)
+
+    async def mail_settings(request: Request):
+        if error := console_error(request, settings.mode):
+            return error
+        mail = request.app.state.mail
+        if request.method in ("GET", "HEAD"):
+            return JSONResponse(mail.public())
+        if not request.app.state.worker.ready:
+            return problem("服务正在停止。", 503)
+        try:
+            payload = request.state.payload
+            if request.url.path.endswith("/test"):
+                return JSONResponse(await mail.test(payload))
+            return JSONResponse(mail.save(payload))
+        except ValueError as exc:
+            return problem(str(exc), 400)
+        except MailError as exc:
+            return problem(str(exc), 502)
+        except OSError:
+            return problem("无法读写邮件配置，请检查 Windows 用户和数据目录。", 500)
+
+    async def wechat_settings(request: Request):
+        if error := console_error(request, settings.mode):
+            return error
+        wechat = request.app.state.wechat
+        if not wechat:
+            return problem("请运行 start-live.bat 后设置微信任务。", 403)
+        if request.method in ("GET", "HEAD"):
+            return JSONResponse(wechat.public())
+        if not request.app.state.worker.ready:
+            return problem("服务正在停止。", 503)
+        try:
+            return JSONResponse(await wechat.edit(request.state.payload))
+        except ValueError as exc:
+            return problem(str(exc), 400)
+        except WeChatError as exc:
+            return problem(str(exc), 502)
+        except OSError:
+            return problem("无法保存微信设置，请检查 Windows 用户和数据目录。", 500)
+
+    async def schedules(request: Request):
+        if error := console_error(request, settings.mode):
+            return error
+        if not request.app.state.worker.ready:
+            return problem("任务服务未就绪，请稍后再试。", 503)
+        data = request.state.payload if request.method == "POST" else None
+        try:
+            # Scheduler.handle may wake the asyncio queue, so run it on the worker's event loop.
+            result = request.app.state.scheduler.handle(data)
+        except ValueError as exc:
+            return problem(str(exc), 400)
+        except RuntimeError as exc:
+            return problem(str(exc), 503)
+        return JSONResponse({**result, "mode": settings.mode})
+
+    async def workstation(request: Request):
+        nonlocal bar, preview
+        if error := console_error(request, settings.mode):
+            return error
+        if request.method == "POST":
+            if not request.app.state.worker.ready:
+                return problem("服务正在停止。", 503)
+            async with bar_change:
+                changes = request.state.payload
+                if not changes or changes.keys() - {"bar_enabled", "preview_enabled"}:
+                    return problem("请指定悬浮条或思考预览开关。", 400)
+                try:
+                    edited = BarPreference(changes.get("bar_enabled", bar.bar_enabled))
+                    display = PreviewPreference(changes.get("preview_enabled", preview.preview_enabled))
+                except ValueError as exc:
+                    return problem(str(exc), 400)
+                try:
+                    if "preview_enabled" in changes:
+                        display.save(settings.data_root)
+                    if "bar_enabled" in changes:
+                        try:
+                            edited.save(settings.data_root)
+                        except OSError:
+                            if display != preview:
+                                preview.save(settings.data_root)
+                            raise
+                except OSError:
+                    preview = PreviewPreference.load(settings.data_root)
+                    return problem("无法保存工作站设置，请检查数据目录的写入权限。", 500)
+                bar, preview = edited, display
+                if "bar_enabled" in changes and bar.bar_enabled and show_bar:
+                    # The bar reads /api/status on startup. Leave the event loop free to respond.
+                    try:
+                        await asyncio.to_thread(show_bar)
+                    except (OSError, RuntimeError):
+                        return problem("设置已保存，但悬浮条未能打开，请检查 data/bar.log。", 500)
+        return JSONResponse({
+            "mode": settings.mode, "bar_enabled": bar.bar_enabled, "preview_enabled": preview.preview_enabled,
+        })
+
+    async def phones(request: Request):
+        if error := console_error(request, settings.mode):
+            return error
+        if request.method == "POST" and not request.app.state.worker.ready:
+            return problem("服务正在停止。", 503)
+        data = request.state.payload if request.method == "POST" else None
+        try:
+            result = await asyncio.to_thread(registry.handle, data)
+        except ValueError as exc:
+            return problem(str(exc), 400)
+        return JSONResponse({**result, "mode": settings.mode})
+
+    async def devices(request: Request):
+        if error := console_error(request, settings.mode):
+            return error
+        if not settings.live:
+            return problem("请运行 start-live.bat 后选择手机。", 403)
+        from .android import list_devices
+
+        try:
+            items = await asyncio.to_thread(list_devices)
+        except RuntimeError as exc:
+            return JSONResponse({"devices": [], "error": str(exc)})
+        response = {"devices": items, "error": None}
+        try:
+            default = registry.default_serial()
+        except ValueError:
+            default = ""  # A damaged preferences file must not block explicit device selection.
+        if default:
+            response["default_serial"] = default
+        return JSONResponse(response)
 
     async def companion_stream(request: Request):
         if error := console_error(request, settings.mode):
@@ -191,22 +410,45 @@ def create_app(
         query = request.query_params.get("q", "").strip()
         if len(query) > 2000:
             return problem("搜索内容过长。", 400)
+        archived = request.query_params.get("archived", "false")
+        if archived not in ("true", "false", "1", "0"):
+            return problem("无效的归档筛选条件。", 400)
         page = int(raw)
         items = request.app.state.worker.store.conversations(
-            limit=41, offset=(page - 1) * 40, query=query
+            limit=41, offset=(page - 1) * 40, query=query, archived=archived in ("true", "1")
         )
         return JSONResponse({"conversations": items[:40], "page": page, "has_more": len(items) > 40})
+
+    async def batch_conversations(request: Request):
+        payload = request.state.payload
+        ids, action = payload.get("ids"), payload.get("action")
+        fields = {"ids", "action"}
+        if action == "delete":
+            if payload.get("confirm") is not True:
+                return problem("请先确认删除所选会话及全部任务记录。", 400)
+            fields.add("confirm")
+        if payload.keys() - fields:
+            return problem("批量会话操作包含不支持的字段。", 400)
+        try:
+            count = request.app.state.worker.store.batch_conversations(ids, action)
+        except ValueError as exc:
+            return problem(str(exc), 400)
+        except LookupError as exc:
+            return problem(str(exc), 404)
+        except ConversationsBusy as exc:
+            return problem(str(exc), 409)
+        return JSONResponse({"ids": ids, "action": action, "count": count})
 
     async def conversation(request: Request):
         cid = request.path_params["conversation_id"]
         store = request.app.state.worker.store
-        title = store.conversation_title(cid)
-        if title is None:
+        info = store.conversation_info(cid)
+        if info is None:
             return problem("该会话不存在，或属于另一种运行模式。", 404)
         before = request.query_params.get("before")
         turns = store.conversation(cid, before=before, limit=31)
         return JSONResponse(
-            {"id": cid, "title": title, "tasks": turns[-30:], "has_more": len(turns) > 30}
+            {"id": cid, **info, "tasks": turns[-30:], "has_more": len(turns) > 30}
         )
 
     async def rename_conversation(request: Request):
@@ -222,6 +464,17 @@ def create_app(
         if title is None:
             return problem("未找到该会话。", 404)
         return JSONResponse({"id": cid, "title": title})
+
+    async def archive_conversation(request: Request):
+        cid = request.path_params["conversation_id"]
+        if not re.fullmatch("[0-9a-f]{32}", cid):
+            return problem("无效的会话编号。", 400)
+        archived = request.state.payload.get("archived")
+        if not isinstance(archived, bool):
+            return problem("请指定是否归档该会话。", 400)
+        if not request.app.state.worker.store.archive_conversation(cid, archived):
+            return problem("未找到该会话。", 404)
+        return JSONResponse({"id": cid, "archived": archived})
 
     async def delete_conversation(request: Request):
         cid = request.path_params["conversation_id"]
@@ -253,14 +506,22 @@ def create_app(
             items = worker.store.list_recent(page_size, status=state, offset=offset)
             return JSONResponse({"tasks": items, "page": page, "page_size": page_size, "total": total})
         payload = request.state.payload
-        return enqueue(worker, payload.get("text"), payload.get("conversation_id"))
+        return enqueue(
+            worker,
+            payload.get("text"),
+            payload.get("conversation_id"),
+            payload.get("target", "windows"),
+            payload.get("serial", ""),
+        )
 
-    def enqueue(worker: Worker, text, conversation_id=None):
+    def enqueue(worker: Worker, text, conversation_id, target, serial):
         if not isinstance(text, str) or not text.strip():
             return problem("请输入任务内容。", 400)
         text = text.strip()
         if len(text) > 2000 or any(0xD800 <= ord(ch) <= 0xDFFF for ch in text) or "\x00" in text:
             return problem("请提交 2000 字以内的有效文本。", 400)
+        if not settings.live and target in ("android", "cooperative"):
+            return problem("手机控制与跨设备协同需要模型，请先运行 start-live.bat。", 422)
         if not settings.live and text not in LOCAL_TASKS and text not in SAFE_APPS:
             return problem(
                 "本地模式只支持内置指令。自由文字任务请先配置模型并运行 start-live.bat。", 422
@@ -270,7 +531,10 @@ def create_app(
         if worker.store.counts()["queued"] >= 50:
             return problem("排队任务已满，请稍后再试。", 429)
         try:
-            task = worker.submit(text, conversation_id)
+            # Resolve a default only once, before storing a brand new phone conversation.
+            if conversation_id is None and target in ("android", "cooperative") and serial == "":
+                serial = registry.default_serial()
+            task = worker.submit(text, conversation_id, target=target, serial=serial)
         except ValueError as exc:
             return problem(str(exc), 400)
         return JSONResponse(task, status_code=202)
@@ -293,18 +557,24 @@ def create_app(
             return JSONResponse(task, status_code=202 if task["stopping"] else 200)
         if task["status"] in ("running", "queued"):
             return problem("请等待当前任务结束。", 409)
-        return enqueue(worker, task["text"], task["conversation_id"])
+        return enqueue(worker, task["text"], task["conversation_id"], task["target"], task["serial"])
 
-    async def event_reasoning(request: Request):
+    async def event_detail(request: Request):
         if error := console_error(request, settings.mode):
             return error
         task_id = request.path_params["task_id"]
         raw = request.path_params["event_id"]
         if re.fullmatch("[1-9][0-9]{0,18}", raw):
-            value = request.app.state.worker.store.reasoning(task_id, int(raw))
+            store = request.app.state.worker.store
+            field = "detail" if request.url.path.endswith("/detail") else "reasoning"
+            try:
+                reader = store.detail if field == "detail" else store.reasoning
+                value = reader(task_id, int(raw))
+            except (OSError, UnicodeError):
+                return problem("无法在当前 Windows 用户下解密该条操作详情。", 500)
             if value is not None:
-                return JSONResponse({"reasoning": value})
-        return problem("未找到该任务对应的模型记录。", 404)
+                return JSONResponse({field: value})
+        return problem("未找到该任务对应的记录。", 404)
 
     async def stop(request):
         if not shutdown:
@@ -327,14 +597,26 @@ def create_app(
             Route("/style.css", static),
             Route("/app.js", static),
             Route("/api/status", status),
+            Route("/api/model", model_settings, methods=["GET", "POST"]),
+            Route("/api/model/test", model_settings, methods=["POST"]),
+            Route("/api/mail", mail_settings, methods=["GET", "POST"]),
+            Route("/api/mail/test", mail_settings, methods=["POST"]),
+            Route("/api/wechat", wechat_settings, methods=["GET", "POST"]),
+            Route("/api/schedules", schedules, methods=["GET", "POST"]),
+            Route("/api/workstation", workstation, methods=["GET", "POST"]),
+            Route("/api/phones", phones, methods=["GET", "POST"]),
+            Route("/api/devices", devices),
             Route("/api/companion/stream", companion_stream),
             Route("/api/conversations", conversations),
+            Route("/api/conversations/batch", batch_conversations, methods=["POST"]),
             Route("/api/conversations/{conversation_id}", conversation),
             Route("/api/conversations/{conversation_id}/rename", rename_conversation, methods=["POST"]),
+            Route("/api/conversations/{conversation_id}/archive", archive_conversation, methods=["POST"]),
             Route("/api/conversations/{conversation_id}/delete", delete_conversation, methods=["POST"]),
             Route("/api/tasks", tasks, methods=["GET", "POST"]),
             Route("/api/tasks/{task_id}", task_action),
-            Route("/api/tasks/{task_id}/events/{event_id}/reasoning", event_reasoning),
+            Route("/api/tasks/{task_id}/events/{event_id}/reasoning", event_detail),
+            Route("/api/tasks/{task_id}/events/{event_id}/detail", event_detail),
             Route("/api/tasks/{task_id}/cancel", task_action, methods=["POST"]),
             Route("/api/tasks/{task_id}/retry", task_action, methods=["POST"]),
             Route("/api/shutdown", stop, methods=["POST"]),

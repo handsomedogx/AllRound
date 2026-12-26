@@ -10,7 +10,7 @@ from contextlib import suppress
 from starlette.websockets import WebSocketDisconnect
 
 from .android import AndroidDevice, _executable
-from .phone_power import SCRCPY
+from .scrcpy_install import REPAIR, SCRCPY, VERSION
 
 SESSION, CONFIG, KEY = 1 << 63, 1 << 62, 1 << 61
 
@@ -30,7 +30,7 @@ class Mirror:
     async def connect(self):
         server = SCRCPY.with_name("scrcpy-server")
         if not server.is_file():
-            raise RuntimeError("请安装 scrcpy 5.2 便携版。")
+            raise RuntimeError(REPAIR)
         d = self.device
         await asyncio.to_thread(d._check)
         await asyncio.to_thread(d._run, "push", str(server), self.jar)
@@ -38,7 +38,7 @@ class Mirror:
         self.port = int(port.strip())
         self.process = await asyncio.create_subprocess_exec(
             _executable(), "-t", d._transport, "shell", "CLASSPATH=" + self.jar, "app_process", "/",
-            "com.genymobile.scrcpy.Server", "5.2", "scid=" + self.scid, "audio=false",
+            "com.genymobile.scrcpy.Server", VERSION, "scid=" + self.scid, "audio=false",
             "tunnel_forward=true", "send_device_meta=false", "power_on=false", "cleanup=false",
             "clipboard_autosync=false", "max_size=1280", "max_fps=30", "video_bit_rate=4000000",
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,

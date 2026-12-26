@@ -299,3 +299,16 @@ def test_adb_stdout_failures_and_exit_errors_are_sanitized(tmp_path, monkeypatch
         PhoneRegistry(tmp_path).handle({"action": action, "address": address, "code": CODE})
     assert "private" not in str(exc.value) and CODE not in str(exc.value)
     assert android.subprocess.run.call_count == 1 and not list(tmp_path.iterdir())
+
+
+def test_bundled_adb_fallback(tmp_path):
+    from allround.scrcpy_install import FOLDER
+
+    bundled = tmp_path / "data" / "tools" / FOLDER / "adb.exe"
+    bundled.parent.mkdir(parents=True)
+    bundled.touch()
+    assert android._executable() == str(bundled)
+    local = tmp_path / "platform-tools" / "adb.exe"
+    local.parent.mkdir()
+    local.touch()
+    assert android._executable() == str(local)

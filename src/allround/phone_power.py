@@ -6,11 +6,9 @@ import os
 import subprocess
 import threading
 import time
-from pathlib import Path
 
 from .android import AndroidDevice, _executable
-
-SCRCPY = Path(__file__).resolve().parents[2] / "data/tools/scrcpy-win64-v5.2/scrcpy.exe"
+from .scrcpy_install import REPAIR, SCRCPY
 
 
 def _checked_frame(device):
@@ -61,7 +59,7 @@ class PhonePanel:
 
     def _start(self, device):
         if not SCRCPY.is_file():
-            raise RuntimeError("请按 README 安装 scrcpy 便携版。")
+            raise RuntimeError(REPAIR)
         device._check()
         power = device._shell("dumpsys", "power")
         if "mIsPowered=true" not in power:

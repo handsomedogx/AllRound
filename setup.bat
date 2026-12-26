@@ -18,5 +18,6 @@ uv pip install --python ".venv\Scripts\python.exe" -r requirements.lock
 if errorlevel 1 exit /b 1
 ".venv\Scripts\python.exe" -B -c "import run, allround.api, allround.companion, uvicorn; print('AllRound is ready.')"
 if errorlevel 1 exit /b 1
+".venv\Scripts\python.exe" -B -X utf8 src\allround\scrcpy_install.py
 echo ready> ".venv\.allround-ready"
 exit /b 0

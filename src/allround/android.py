@@ -12,6 +12,8 @@ from pathlib import Path
 from PIL import Image
 from skydive_agent.actions.android_executor import ANDROID_APP_PACKAGES
 
+from .scrcpy_install import FOLDER
+
 _KEYS = {"back": "4", "home": "3", "recents": "187", "enter": "66", "delete": "67"}
 _CALCULATORS = (
     "com.coloros.calculator",
@@ -46,6 +48,9 @@ def _executable() -> str:
         exe = Path(folder) / ("adb.exe" if os.name == "nt" else "adb")
         if exe.is_absolute() and exe.is_file():
             return str(exe)
+    bundled = Path(__file__).resolve().parents[2] / "data" / "tools" / FOLDER / "adb.exe"
+    if bundled.is_file():
+        return str(bundled)
     raise AdbNotFound(
         "未找到 adb。请从 Android 官网下载 SDK Platform-Tools，将解压后的 platform-tools 文件夹放入 AllRound 根目录。"
     )

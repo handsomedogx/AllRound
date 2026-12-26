@@ -17,6 +17,7 @@ AllRound 在这台电脑上运行 MiniSkydive 执行引擎。可以在桌面悬�
 | 入口 | 用途 |
 | --- | --- |
 | [start.bat](start.bat) | 启动工作站，默认显示悬浮条。如果已在设置里关闭悬浮条，启动时会保持隐藏。 |
+| [install-scrcpy.bat](install-scrcpy.bat) | 单独补装投屏和关屏值守需要的 scrcpy 便携版。 |
 | [console.bat](console.bat) | 打开[Web 控制台](http://127.0.0.1:18790/)，保留悬浮条开关。 |
 | [stop.bat](stop.bat) | 停止后台服务。只关闭浏览器时，服务仍继续执行。 |
 | [backup.bat](backup.bat) | 在线备份会话数据库，包括旧版保留的历史库。逐个校验，不上传到 Git。 |
@@ -177,7 +178,7 @@ AllRound 在这台电脑上运行 MiniSkydive 执行引擎。可以在桌面悬�
 
 ### 安装 ADB
 
-1. 从 Android 官网下载 [SDK Platform-Tools 的 Windows 版](https://developer.android.com/tools/releases/platform-tools)，解压后把整个 `platform-tools` 文件夹放进 `AllRound` 项目目录。确认 `AllRound\platform-tools\adb.exe` 存在。已有 Android SDK 时可使用 SDK 下的 `platform-tools`，也可将该目录加入 PATH 后重启工作站。
+1. AllRound 优先使用已安装的 Android SDK、项目内的 `platform-tools` 和 PATH 中的 ADB，找不到时会使用 scrcpy 自带的 ADB。也可以从 Android 官网下载 [SDK Platform-Tools 的 Windows 版](https://developer.android.com/tools/releases/platform-tools)，解压到 `AllRound\platform-tools\`。
 2. 在手机「设置 → 关于手机」找到版本号并连续点按，按提示开启开发者选项。不同厂商的菜单位置可能略有差异。只允许自己信任的电脑调试手机。
 3. 双击 `settings.bat`，或打开[工作站设置](http://127.0.0.1:18790/#settings)中的「Android 手机」。选择下面一种方式连接。
 
@@ -209,7 +210,9 @@ AllRound 在这台电脑上运行 MiniSkydive 执行引擎。可以在桌面悬�
 - **开启关屏值守** 需先接电、解锁并停在普通界面。在任务队列空闲时开启，确认手机面板确实熄灭，再用投屏核对画面。scrcpy 会临时启用充电保活，手机仍处于解锁状态，触摸可能有效，请放在安全位置。面板未熄灭时请结束值守。
 - 停止投屏或关闭网页不会结束值守。回到同一设备点击「结束关屏值守」，或正常停止工作站，scrcpy 会尝试恢复原设置。异常断连请检查手机充电常亮选项。重启、掉线、手动锁屏后可能需要重新连接、解锁并开启值守。不会保存或输入密码。
 
-实时投屏与关屏值守依赖 [scrcpy v5.2 Windows 便携版](https://github.com/Genymobile/scrcpy/releases/tag/v5.2)，完整解压到 `AllRound/data/tools/scrcpy-win64-v5.2/`，该目录应包含 `scrcpy.exe` 和 `scrcpy-server`。视频和控制协议与此版本配套，需要已授权的 ADB 连接。工作站运行时仍须保持电脑唤醒。
+投屏和关屏值守使用 [scrcpy v5.2 Windows 便携版](https://github.com/Genymobile/scrcpy/releases/tag/v5.2)。`setup.bat` 和 `start.bat` 会检查所需文件，缺失时下载官方 Win64 压缩包，校验 SHA-256 后安装到 `AllRound/data/tools/scrcpy-win64-v5.2/`。安装失败不影响其他功能启动，可双击 `install-scrcpy.bat` 重试。运行时需要已授权的 ADB 连接，电脑须保持唤醒。
+
+**离线部署**可把 [scrcpy-win64-v5.2.zip](https://github.com/Genymobile/scrcpy/releases/download/v5.2/scrcpy-win64-v5.2.zip) 原样放入目标项目的 `AllRound/data/tools/` 再启动，或从已有部署复制整个 `scrcpy-win64-v5.2` 文件夹到该目录。无需复制其他工作站数据。损坏的本地压缩包需要移走或替换后再重试。
 
 ### 在 Windows 和手机之间切换
 

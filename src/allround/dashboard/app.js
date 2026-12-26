@@ -12,10 +12,19 @@ const kinds = {
   verify: "复核", reply: "回复", warning: "提示", model: "模型",
 };
 const drafts = new Map();
+const filePicker = $("file-picker");
+let pendingFiles = [];
 const openSteps = new Map();
 // Keep only the open panels. Never copy detail text to turns, drafts or storage.
 const openDetails = new Map();
-let mode, ready = false, sending = false, missing = false;
+const mode = "live"; // Required by the workstation API.
+// Only the dedicated tunnel serves HTTPS. Authorization is enforced on its listener.
+const remoteView = location.protocol === "https:";
+document.body.classList.toggle("remote-view", remoteView);
+$("remote-logout").hidden = !remoteView;
+let ready = false, needsSetup = false, setupPrompted = false, supportsUploads = false;
+let switchingBar = false;
+let sending = false, missing = false;
 let timer, toastTimer, request, searchTimer;
 let current = "", chats = [], turns = [], hasOlder = false, follow = true;
 const recent = {query: "", pages: 1}, archived = {query: "", pages: 1};
@@ -85,23 +94,104 @@ function resetRoute() {
 }
 
 function destination() {
-  if (!mode) return null;
+  if (!ready) return null;
   if (!current) {
     if (newTarget === "windows") return {target: "windows", serial: ""};
     const serial = $("new-phone").value;
-    return mode === "live" && serial && !choiceRequest ? {target: newTarget, serial} : null;
+    return serial && !choiceRequest ? {target: newTarget, serial} : null;
   }
   const task = turns[0];
   if (task?.conversation_id !== current) return null;
-  if (mode === "live" && ["android", "cooperative"].includes(task.target) && task.serial) {
+  if (["android", "cooperative"].includes(task.target) && task.serial) {
     return {target: task.target, serial: task.serial};
   }
   return task.target === "windows" ? {target: "windows", serial: ""} : null;
 }
 
+function fileSize(bytes) {
+  if (bytes < 1024) return bytes + " B";
+  return bytes < 1048576 ? (bytes / 1024).toFixed(1) + " KiB" : (bytes / 1048576).toFixed(1) + " MiB";
+}
+
+function fileItem({name, size}, remove) {
+  const item = el("div", "file-item");
+  item.title = name;
+  item.append(icon("clip-icon"), el("bdi", "", name), el("small", "", fileSize(size)));
+  if (remove) {
+    const button = el("button");
+    button.type = "button";
+    button.setAttribute("aria-label", "移除附件「" + name + "」");
+    button.append(icon("close"));
+    button.onclick = remove;
+    item.append(button);
+  }
+  return item;
+}
+
+function setFiles(files) {
+  pendingFiles = files;
+  $("pending-files").hidden = !files.length;
+  const total = files.reduce((sum, file) => sum + file.size, 0);
+  $("file-summary").textContent = files.length + "/5 个附件 · " + fileSize(total) +
+    " / 16 MiB · 仅本轮使用，图片将发送给模型";
+  $("file-list").replaceChildren(...files.map(file => fileItem(file, () => {
+    setFiles(pendingFiles.filter(other => other !== file));
+    controls();
+    $("attach").focus();
+  })));
+}
+
+function addFiles(files, pasted = false) {
+  if (!files.length || sending || changingChats) return;
+  if (!supportsUploads) return message("请重启工作站以启用附件。");
+  if (destination()?.target !== "windows" || missing) return message("请在 Windows 任务中添加附件。");
+  if (pendingFiles.length + files.length > 5) return message("每次最多添加 5 个附件。");
+  const allowed = filePicker.accept.split(",");
+  const next = [...pendingFiles];
+  for (const file of files) {
+    const ext = file.name.slice(file.name.lastIndexOf(".")).toLowerCase();
+    if (!allowed.includes(ext)) return message("不支持此格式。可添加常见图片、Office 文档、PDF、文本或 ZIP。");
+    if (!file.size) return message("无法添加空文件。");
+    let name = file.name;
+    const exists = () => next.some(f => f.name.normalize().toLowerCase() === name.normalize().toLowerCase());
+    // Clipboard screenshots often all have the same browser-generated name.
+    if (pasted && file.type.startsWith("image/")) {
+      for (let n = 2; exists(); n++) name = file.name.slice(0, -ext.length) + " (" + n + ")" + ext;
+    }
+    if ([...name].length > 140 || name.startsWith(".") || name !== name.trim() || /[<>:"/\\|?*]/.test(name)) {
+      return message("请使用有效的 Windows 文件名，最多 140 字。");
+    }
+    if (exists()) return message("附件重名，请先重命名。");
+    next.push(name === file.name ? file : new File([file], name, {type: file.type}));
+  }
+  if (next.reduce((sum, file) => sum + file.size, 0) > 16 * 1024 * 1024) {
+    return message("附件合计不能超过 16 MiB。");
+  }
+  showNewest = false;
+  quick(false);
+  setFiles(next);
+  $("file-list").scrollTop = $("file-list").scrollHeight;
+  controls();
+  promptBox.focus();
+}
+
+function encodeFile(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve({name: file.name, data: reader.result.split(",")[1]});
+    reader.onerror = reader.onabort = reject;
+    reader.readAsDataURL(file);
+  });
+}
+
 function controls() {
   const locked = !ready || sending || changingChats;
-  $("submit").disabled = locked || missing || !destination() || !promptBox.value.trim();
+  const route = destination();
+  $("attach").hidden = route?.target !== "windows";
+  $("attach").disabled = locked || !supportsUploads || missing || pendingFiles.length >= 5;
+  for (const button of $("file-list").querySelectorAll("button")) button.disabled = sending || changingChats;
+  $("quick").disabled = locked || !!pendingFiles.length;
+  $("submit").disabled = locked || missing || !route || !promptBox.value.trim();
   $("new-target").disabled = $("new-manage").disabled = !ready || sending;
   $("new-phone").disabled = $("new-refresh").disabled = !ready || sending || !!choiceRequest;
   $("conversation-open").disabled = locked || selecting;
@@ -118,52 +208,54 @@ function controls() {
 }
 
 function station(data) {
-  const previous = mode;
-  mode = data.mode;
-  ready = data.ready && ["local", "live"].includes(mode);
-  if (previous && previous !== mode) {
-    if ($("mail-dialog").open) $("mail-dialog").close();
-    if (modelDialog.open) modelDialog.close();
-    if (wechatDialog.open) wechatDialog.close();
-    if (settingsDialog.open) settingsDialog.close();
-    if (schedulesDialog.open) schedulesDialog.close();
-    closeConversationPanel();
-    resetSearch(true);
-    history.replaceState(null, "", location.pathname);
-    select("", true, previous);
-    message("运行模式已切换，请重新确认任务。");
+  if (data.mode !== mode) throw Error("工作站版本不兼容。");
+  supportsUploads = data.web_attachments === true;
+  $("tunnel-indicator").hidden = remoteView || !data.tunnel_running;
+  if (!remoteView && !$("tunnel-settings").open) $("tunnel-state").textContent = data.tunnel_running ? "运行中" : "已关闭";
+  needsSetup = !!data.needs_setup;
+  ready = !!data.ready && !needsSetup;
+  if (!switchingBar) {
+    $("bar-enabled").setAttribute("aria-checked", String(data.bar_enabled === true));
+    $("bar-enabled").disabled = !ready;
   }
-  $("mail-open").disabled = $("configure").disabled = $("wechat-open").disabled = !ready;
+  $("configure").disabled = !ready && !needsSetup;
+  $("mail-open").disabled = $("wechat-open").disabled = !ready;
   $("settings-open").disabled = !ready;
   $("schedules-open").disabled = $("schedules-mobile").disabled = !ready;
-  if (ready && location.hash === "#mail" && !mailDialog.open) $("mail-open").click();
-  if (ready && location.hash === "#model" && !modelDialog.open) $("configure").click();
-  if (ready && location.hash === "#wechat" && !wechatDialog.open) $("wechat-open").click();
-  if (ready && location.hash === "#settings" && !settingsDialog.open) $("settings-open").click();
-  if (ready && location.hash === "#schedules" && !schedulesDialog.open) $("schedules-open").click();
-  const live = mode === "live";
-  document.body.dataset.mode = mode;
-  $("model-name").hidden = !live;
-  $("model-name").textContent = $("model-name").title = data.model || "未设置模型";
-  $("probe").textContent = live ? "测试视觉模型" : "测试任务链路";
+  if (needsSetup) {
+    for (const dialog of [mailDialog, wechatDialog, settingsDialog, schedulesDialog]) {
+      if (dialog.open) dialog.close();
+    }
+    if (!setupPrompted) {
+      setupPrompted = true;
+      if (!modelDialog.open) $("configure").click();
+    }
+  }
+  if (!remoteView && !modelDialog.open) {
+    if (location.hash === "#model") $("configure").click();
+    if (ready && location.hash === "#mail" && !mailDialog.open) $("mail-open").click();
+    if (ready && location.hash === "#wechat" && !wechatDialog.open) $("wechat-open").click();
+    if (ready && location.hash === "#settings" && !settingsDialog.open) $("settings-open").click();
+    if (ready && location.hash === "#schedules" && !schedulesDialog.open) $("schedules-open").click();
+  }
+  $("model-name").hidden = !data.model;
+  $("model-name").textContent = $("model-name").title = data.model || "";
   $("resolution").textContent = data.screen ? data.screen.width + " × " + data.screen.height : "";
-  $("connection").textContent = ready ? "服务在线" : "未就绪";
+  $("connection").textContent = ready ? "服务在线" : needsSetup ? "待配置模型" : "未就绪";
   $("connection").classList.toggle("online", ready);
   stoppingId = data.stopping_id;
   const queue = (stoppingId ? "停止中" : data.active_task || data.queue?.running ? "执行中" : "空闲") +
     " · 排队 " + (data.queue?.queued || 0);
-  const profile = live ? "模型模式" : "本地模式";
   const minutes = Math.floor((data.uptime_s || 0) / 60);
   const uptime = minutes >= 60 ? Math.floor(minutes / 60) + " 小时 " + minutes % 60 + " 分钟"
     : minutes ? minutes + " 分钟" : "不到 1 分钟";
-  $("queue-status").textContent = profile + " · " + queue;
-  $("system-status").textContent = "AllRound " + (data.app_version || "") +
-    " · " + $("connection").textContent + " · " + profile + " · " + queue + " · 已运行 " + uptime;
-  $("preview-state").hidden = live && !!data.preview_available;
-  $("preview-state").textContent = live ? "需在「模型配置」中开启「保存模型返回的思考文本」。"
-    : "本地模式不提供预览。请在「模型配置」中开启「保存模型返回的思考文本」，再启动模型模式。";
-  $("warning").hidden = ready;
-  $("warning").textContent = ready ? "" : data.detail;
+  $("queue-status").textContent = ready ? queue : "";
+  $("system-status").textContent = $("connection").textContent + " · " + queue;
+  $("system-info").textContent = "AllRound " + (data.app_version || "") + " · 已运行 " + uptime;
+  $("preview-state").hidden = !!data.preview_available;
+  $("preview-state").textContent = "需在「模型配置 → 高级设置」中开启思考记录。";
+  $("warning").hidden = ready && supportsUploads;
+  $("warning").textContent = ready ? "请重启工作站以启用附件和远程访问。" : data.detail;
 }
 
 function deviceLabel(task, compact = false) {
@@ -347,10 +439,10 @@ function trace(task, latest) {
     const row = el("li", event.kind);
     row.append(el("b", "", kinds[event.kind] || "记录"), el("span", "", event.message),
                timestamp(event.created_at));
-    if (event.has_detail === true && event.id != null) {
+    if (!remoteView && event.has_detail === true && event.id != null) {
       row.append(eventDetail(task.id, event.id, "detail"));
     }
-    if (event.kind === "model" && event.has_reasoning && event.id != null) {
+    if (!remoteView && event.kind === "model" && event.has_reasoning && event.id != null) {
       row.append(eventDetail(task.id, event.id, "reasoning"));
     }
     steps.append(row);
@@ -382,7 +474,7 @@ function phoneScreenshot(taskId, eventId) {
     button.disabled = true;
     try {
       const path = "/api/tasks/" + encodeURIComponent(taskId) + "/events/" + eventId + "/screenshot";
-      const {screenshot} = await consoleRequest(path, mode, null, AbortSignal.timeout(15000));
+      const {screenshot} = await consoleRequest(path, null, AbortSignal.timeout(15000));
       if (!screenshot?.startsWith("data:image/jpeg;base64,")) throw Error();
       const image = el("img");
       image.alt = "手机截图";
@@ -404,7 +496,13 @@ function phoneScreenshot(taskId, eventId) {
 function turn(task, latest) {
   const row = el("article");
   row.dataset.id = task.id;
-  row.append(el("p", "question", task.text), timestamp(task.created_at));
+  row.append(el("p", "question", task.text));
+  if (task.attachments?.length) {
+    const files = el("div", "file-list");
+    files.append(...task.attachments.map(file => fileItem(file)));
+    row.append(files);
+  }
+  row.append(timestamp(task.created_at));
   const profile = el("div", "profile");
   profile.append(icon("logo"), el("strong", "", "AllRound"),
                  el("span", "state " + task.status, labels[task.status]));
@@ -462,7 +560,7 @@ function selectMirror(serial) {
   if (mirror) pollMirror(mirror, "status");
 }
 function updateMirrorDevices(data) {
-  if (mode !== "live") return;
+  if (remoteView) return;
   const phones = phoneOptions(data, mirrorMenu, true);
   const preferred = phones.find(phone => phone.serial === data.default_serial);
   const fallback = preferred || (phones.length === 1 && !data.default_serial ? phones[0] : null);
@@ -471,10 +569,10 @@ function updateMirrorDevices(data) {
     (phones.length ? "请先选择投屏手机" : "未发现在线手机，请在设备管理中连接");
 }
 async function refreshMirrorDevices() {
-  if (mode !== "live" || $("mirror-refresh").disabled) return;
+  if (remoteView || $("mirror-refresh").disabled) return;
   $("mirror-refresh").disabled = true;
   try {
-    updateMirrorDevices(await workRequest("/api/phones", mode, null, AbortSignal.timeout(15000)));
+    updateMirrorDevices(await workRequest("/api/phones", null, AbortSignal.timeout(15000)));
   } catch (error) {
     if (!mirror) selectMirror("");
     $("mirror-state").textContent = error.message;
@@ -485,7 +583,7 @@ async function refreshMirrorDevices() {
 mirrorMenu.onchange = () => selectMirror(mirrorMenu.value);
 $("mirror-refresh").onclick = refreshMirrorDevices;
 function renderMirror(serial) {
-  if (mode !== "live" || !ready) return;
+  if (remoteView || !ready) return;
   $("mirror").hidden = $("mirror-toggle").hidden = false;
   mirrorMenu.disabled = !!serial;
   if (serial && serial !== mirror?.serial) selectMirror(serial);
@@ -516,7 +614,7 @@ async function pollMirror(session, action) {
     $("mirror-state").textContent = action === "start" ? "正在关屏并验证保活…" : "正在恢复屏幕设置…";
   }
   try {
-    const data = await workRequest("/api/phone-panel", mode, {serial: session.serial, action},
+    const data = await workRequest("/api/phone-panel", {serial: session.serial, action},
       AbortSignal.timeout(changing ? 45000 : 20000));
     if (!active()) return;
     session.running = data.running;
@@ -678,27 +776,29 @@ window.addEventListener("pagehide", () => { if (mirror) stopStream(mirror); });
 function renderDestination() {
   const route = destination();
   renderMirror(route?.serial);
-  const live = mode === "live";
   $("archive-hint").hidden = !current || !threadArchived || missing;
-  $("new-route").hidden = !!current || !live;
+  $("new-route").hidden = !!current || !ready;
   $("new-phone-row").hidden = newTarget === "windows";
-  $("mode").hidden = !route;
+  $("device-label").hidden = !route;
   $("quick").hidden = route?.target !== "windows";
   if ($("quick").hidden) quick(false);
   if (!route) {
-    $("hint").textContent = current ? "" : choiceHint;
+    $("hint").textContent = current || !ready ? "" : choiceHint;
   } else if (route.target === "cooperative") {
-    $("mode").textContent = "跨设备协同";
+    $("device-label").textContent = "跨设备协同";
     $("hint").textContent = "模型可在 Windows 和手机 " + route.serial +
       " 之间自动切换，查看并操作两端画面。按 Esc 可中断。";
   } else if (route.target === "android") {
-    $("mode").textContent = "手机控制";
+    $("device-label").textContent = "手机控制";
     $("hint").textContent = "控制手机 " + route.serial + "。指令和手机画面会发送给模型，按 Esc 可中断。";
   } else {
-    $("mode").textContent = live ? "Windows 控制" : "内置指令";
-    $("hint").textContent = live
-      ? "自由文字任务会发送桌面截图并操作电脑，按 Esc 可中断。"
-      : "本地模式支持 5 条快捷指令。配置模型后可使用自由文字。";
+    $("device-label").textContent = "Windows 控制";
+    $("hint").textContent = "自由文字任务会发送桌面截图并操作电脑，按 Esc 可中断。";
+  }
+  if (remoteView && route) {
+    $("hint").textContent = route.target === "windows"
+      ? "模型可查看屏幕并操作电脑。离开网页后任务仍会继续。"
+      : "模型可查看所选设备的画面并执行操作。离开网页后任务仍会继续。";
   }
 }
 
@@ -710,20 +810,18 @@ function renderThread() {
   $("meta").textContent = current && !missing
     ? (threadArchived ? "已归档" : "会话记录") + " · " + (chat?.task_count || turns.length + (hasOlder ? "+" : "")) + " 轮"
     : "Windows 工作站";
-  promptBox.disabled = missing && !promptBox.value;
-  promptBox.readOnly = missing;
+  promptBox.disabled = (needsSetup || missing) && !promptBox.value;
+  promptBox.readOnly = needsSetup || missing;
   $("copy-draft").hidden = !missing || !promptBox.value;
-  promptBox.placeholder = missing ? "请先选择可用的会话" : mode === "live"
-    ? (current ? "继续这段对话…" : "描述你想完成的任务…")
-    : "选择快捷指令，或在这里输入指令…";
+  promptBox.placeholder = needsSetup ? "保存模型配置后即可发送任务" : missing ? "请先选择可用的会话"
+    : current ? "继续这段对话…" : "描述你想完成的任务…";
   $("empty").hidden = turns.length > 0;
-  $("intro").textContent = missing ? "未找到会话" : "开始新会话";
-  $("intro-text").textContent = missing ? (promptBox.value
+  $("intro").textContent = needsSetup ? "先配置视觉模型" : missing ? "未找到会话" : "开始新会话";
+  $("intro-text").textContent = needsSetup ? "点击右上角的「模型配置」，填写接口信息并保存后即可开始。"
+    : missing ? (promptBox.value
     ? "该会话已不存在。未发送的草稿仍保留在下方，复制后可在新会话中使用。"
-    : "请检查会话地址，或切换回创建它时的运行模式。")
-    : mode === "live"
-      ? "在下方选择 Windows、手机或跨设备协同。发送后，这段会话将继续使用同一设备。"
-      : "在下方发送指令。执行过程和回复会保存在这台电脑上。";
+    : "请检查会话地址，或从侧栏选择其他会话。")
+    : "在下方选择 Windows、手机或跨设备协同。发送后，这段会话将继续使用同一设备。";
   const signature = JSON.stringify([turns, hasOlder]);
   if (signature === lastThread) return;
   lastThread = signature;
@@ -756,25 +854,22 @@ function renderThread() {
   else if (replacement) view.scrollTop += replacement.getBoundingClientRect().top - y;
 }
 
-function draftKey(id, profile = mode) {
-  return profile + "/" + id;
-}
-
-function select(id, auto = false, previousMode = mode) {
+function select(id, auto = false) {
   closeConversationPanel();
   if (selecting) setSelecting(false);
   discardDetails();
   selection++;
-  if (current !== id || previousMode !== mode) {
-    const key = draftKey(current, previousMode);
-    if (promptBox.value) drafts.set(key, {
-      text: promptBox.value, target: newTarget, serial: draftSerial || $("new-phone").value,
+  if (current !== id) {
+    if (promptBox.value || pendingFiles.length) drafts.set(current, {
+      text: promptBox.value, files: pendingFiles, target: newTarget, serial: draftSerial || $("new-phone").value,
     });
-    else drafts.delete(key);
-    if (!current || previousMode !== mode) resetRoute();
-    const draft = drafts.get(draftKey(id));
+    else drafts.delete(current);
+    if (!current) resetRoute();
+    const draft = drafts.get(id);
+    drafts.delete(id);
     promptBox.value = draft?.text || "";
-    if (!id && draft && mode === "live" && draft.target !== "windows") {
+    setFiles(draft?.files || []);
+    if (!id && draft && draft.target !== "windows") {
       newTarget = draft.target;
       draftSerial = draft.serial;
       $("new-target").querySelector('input[value="' + newTarget + '"]').checked = true;
@@ -784,7 +879,7 @@ function select(id, auto = false, previousMode = mode) {
   current = id;
   showNewest = auto;
   missing = hasOlder = false;
-  promptBox.disabled = promptBox.readOnly = false;
+  promptBox.disabled = promptBox.readOnly = needsSetup;
   follow = true;
   turns = [];
   threadArchived = false;
@@ -799,7 +894,7 @@ function select(id, auto = false, previousMode = mode) {
   $("title").textContent = id ? "正在读取会话…" : "新会话";
   $("meta").textContent = "";
   controls();
-  if (!id && newTarget !== "windows") refreshChoices();
+  if (ready && !id && newTarget !== "windows") refreshChoices();
 }
 
 function fromHash() {
@@ -816,6 +911,7 @@ function fromHash() {
 
 async function read(path, signal) {
   const response = await fetch(path, {signal, cache: "no-store"});
+  if (remoteView && response.status === 401) location.reload();
   if (response.status === 404) return null;
   if (!response.ok) throw Error(response.status);
   return response.json();
@@ -862,16 +958,18 @@ async function refresh() {
   request?.abort();
   const reader = request = new AbortController();
   const limit = setTimeout(() => reader.abort(), 8000);
-  let busy = false;
+  let busy = false, configuring = false;
   try {
     const data = await read("/api/status", reader.signal);
     if (reader !== request) return;
     station(data);
     showActive(data.active_task);
-    busy = Boolean(data.active_task || data.queue.running || data.queue.queued);
+    configuring = needsSetup;
+    busy = Boolean(data.active_task || data.queue?.running || data.queue?.queued);
     await readHistory(reader);
     if (reader !== request) return;
-    if (showNewest && collection === recent && !collection.query.trim() && chats.length && !promptBox.value) {
+    if (showNewest && collection === recent && !collection.query.trim() &&
+        chats.length && !promptBox.value && !pendingFiles.length) {
       select(chats[0].id);
       history.replaceState(null, "", "#" + current);
     }
@@ -901,7 +999,7 @@ async function refresh() {
       }
       if (removed && !changingChats) {
         discardDetails();
-        if (!promptBox.value) {
+        if (!promptBox.value && !pendingFiles.length) {
           history.replaceState(null, "", "#new");
           select("");
         }
@@ -913,7 +1011,15 @@ async function refresh() {
     renderThread();
   } catch {
     if (reader !== request) return;
+    // A failed history request must not block first-time model setup.
+    if (configuring) {
+      if (!chats.length) $("no-history").textContent = "暂时无法读取会话记录";
+      lastNav = "";
+      renderThread();
+      return;
+    }
     ready = false;
+    $("bar-enabled").disabled = true;
     $("mail-open").disabled = $("configure").disabled = $("wechat-open").disabled = true;
     $("settings-open").disabled = true;
     $("schedules-open").disabled = $("schedules-mobile").disabled = true;
@@ -923,7 +1029,9 @@ async function refresh() {
     $("system-status").textContent = "服务已断开。请检查工作站是否正在运行。";
     $("active").hidden = true;
     $("warning").hidden = false;
-    $("warning").textContent = "服务已断开。运行 start.bat 或 start-live.bat 后，页面会自动重连。";
+    $("warning").textContent = remoteView
+      ? "与工作站的连接已断开，请检查网络或在电脑端确认远程网址。"
+      : "服务已断开。运行 start.bat 后，页面会自动重连。";
   } finally {
     clearTimeout(limit);
     if (reader === request) {
@@ -957,22 +1065,43 @@ async function earlier() {
 async function post(path, body) {
   if (!ready || sending || changingChats || missing && body.text) return;
   const id = current, token = selection;
+  const files = body.text ? pendingFiles : [];
+  if (files.length && !supportsUploads) return message("请重启工作站以启用附件。");
+  if (files.length && body.target !== "windows") return message("只有 Windows 任务可以发送附件。");
   sending = true;
   controls();
   try {
+    if (files.length) {
+      $("submit").textContent = "上传中…";
+      try {
+        body.attachments = await Promise.all(files.map(encodeFile));
+      } catch {
+        return message("读取附件失败，请重新选择文件。");
+      }
+    }
     const response = await fetch(path, {
       method: "POST",
       headers: {"Content-Type": "application/json", "X-AllRound": "1", "X-AllRound-Mode": mode},
       body: JSON.stringify(body),
-      signal: AbortSignal.timeout(10000),
+      signal: AbortSignal.timeout(files.length ? 120000 : 10000),
     });
     const task = await response.json();
-    if (selection !== token) return;
     if (!response.ok) {
       message(task.error || "操作失败，请刷新后再试。");
       return;
     }
-    if (body.text && promptBox.value.trim() === body.text) promptBox.value = "";
+    // The user may have switched chats during a large upload. Clear only the sent draft.
+    if (body.text) {
+      const draft = drafts.get(id);
+      if (current === id && pendingFiles === files) {
+        if (files.length) setFiles([]);
+        if (promptBox.value.trim() === body.text) promptBox.value = "";
+      } else if (draft?.files === files) {
+        draft.files = [];
+        if (draft.text.trim() === body.text || !draft.text) drafts.delete(id);
+      }
+    }
+    if (selection !== token) return;
     if (!path.endsWith("/cancel")) {
       if (!id) {
         resetSearch();
@@ -987,7 +1116,9 @@ async function post(path, body) {
   } catch {
     message("未收到操作结果。请先核对会话记录，避免重复执行。");
   } finally {
+    if (files.length) $("submit").replaceChildren("发送", icon("send"));
     sending = false;
+    controls();
     await refresh();
   }
 }
@@ -1011,13 +1142,9 @@ function showCollection(next) {
   $("more-chats").hidden = true;
 }
 
-function resetSearch(both = false) {
+function resetSearch() {
   recent.query = "";
   recent.pages = 1;
-  if (both) {
-    archived.query = "";
-    archived.pages = 1;
-  }
   showCollection(recent);
 }
 
@@ -1044,12 +1171,12 @@ function quick(open) {
   $("quick").setAttribute("aria-expanded", String(open));
 }
 
-async function consoleRequest(path, expectedMode, body, signal) {
+async function consoleRequest(path, body, signal) {
   let response, data;
   try {
     response = await fetch(path, {
       method: body ? "POST" : "GET", body: body ? JSON.stringify(body) : undefined,
-      headers: {"X-AllRound": "1", "X-AllRound-Mode": expectedMode, "Content-Type": "application/json"},
+      headers: {"X-AllRound": "1", "X-AllRound-Mode": mode, "Content-Type": "application/json"},
       signal, cache: "no-store", redirect: "error",
     });
     data = await response.json();
@@ -1144,7 +1271,7 @@ function openConversation(chat, anchor) {
   if (!ready || changingChats || sending || selecting) return;
   if (conversationSession?.anchor === anchor) return closeConversationPanel(true);
   closeConversationPanel();
-  conversationSession = {anchor, items: [{...chat}], mode};
+  conversationSession = {anchor, items: [{...chat}]};
   anchor.setAttribute("aria-expanded", "true");
   setMoveLabel($("conversation-archive"), chat.archived);
   $("conversation-select").hidden = !chats.some(row => row.id === chat.id);
@@ -1206,7 +1333,7 @@ function conversationForm(action) {
       return chars.length > 12 ? chars.slice(0, 12).join("") + "…" : item.title;
     }).join("、") + (items.length > 3 ? " 等" : "");
   }
-  const hasDraft = items.some(item => item.id === current ? promptBox.value : drafts.has(draftKey(item.id)));
+  const hasDraft = items.some(item => item.id === current ? promptBox.value || pendingFiles.length : drafts.has(item.id));
   $("conversation-hint").hidden = !remove;
   $("conversation-hint").textContent = remove
     ? "会话及全部任务记录将永久删除，无法恢复。" + (hasDraft ? "未发送的草稿也会删除。" : "") +
@@ -1228,9 +1355,10 @@ function applyChange(items, action, data) {
   }
   chats = chats.filter(chat => !ids.has(chat.id));
   if (action === "delete") {
-    for (const id of ids) drafts.delete(draftKey(id));
+    for (const id of ids) drafts.delete(id);
     if (ids.has(current)) {
       promptBox.value = "";
+      setFiles([]);
       history.replaceState(null, "", "#new");
       select("");
     }
@@ -1241,7 +1369,7 @@ function applyChange(items, action, data) {
 }
 
 async function editConversation(action, session = conversationSession) {
-  if (!session || changingChats || !ready || sending || mode !== session.mode || !session.items.length) return;
+  if (!session || changingChats || !ready || sending || !session.items.length) return;
   const {items, batch} = session;
   const ids = items.map(item => item.id), id = ids[0];
   const body = batch ? {ids, action} : action === "rename" ? {title: $("conversation-name").value.trim()}
@@ -1252,8 +1380,7 @@ async function editConversation(action, session = conversationSession) {
   $("conversation-feedback").hidden = true;
   controls();
   try {
-    const data = await consoleRequest(path, session.mode, body, AbortSignal.timeout(10000));
-    if (mode !== session.mode) return;
+    const data = await consoleRequest(path, body, AbortSignal.timeout(10000));
     const valid = batch ? data.action === action && data.count === ids.length &&
         Array.isArray(data.ids) && data.ids.length === ids.length && ids.every((cid, i) => data.ids[i] === cid)
       : data.id === id && (action === "delete" ? data.deleted === true : action === "rename"
@@ -1266,7 +1393,6 @@ async function editConversation(action, session = conversationSession) {
     const verbs = {archive: "已归档", restore: "已恢复", delete: "已删除", rename: "已更新会话名称"};
     message(verbs[action] + (action === "rename" ? "" : batch ? " " + ids.length + " 个会话" : "会话") + "。");
   } catch (error) {
-    if (mode !== session.mode) return;
     if (session === conversationSession) {
       $("conversation-feedback").textContent = error.message;
       $("conversation-feedback").hidden = false;
@@ -1302,7 +1428,7 @@ $("conversation-form").onsubmit = event => {
 
 function batchSession(anchor) {
   const items = chats.filter(chat => picked.has(chat.id)).map(chat => ({...chat}));
-  return {items, mode, batch: true, anchor};
+  return {items, batch: true, anchor};
 }
 $("batch-archive").onclick = event => {
   editConversation(collection === archived ? "restore" : "archive", batchSession(event.currentTarget));
@@ -1333,12 +1459,75 @@ $("conversation-menu").onkeydown = event => {
   buttons[(next + buttons.length) % buttons.length].focus();
 };
 
+function openSettingsDialog(dialog) {
+  for (const section of dialog.querySelectorAll("details")) section.open = false;
+  dialog.showModal();
+  dialog.scrollTop = 0;
+}
+
+// Reveal the field before the browser tries to focus it for validation.
+document.addEventListener("invalid", event => {
+  for (let node = event.target.closest("dialog details"); node; node = node.parentElement.closest("details")) {
+    node.open = true;
+  }
+}, true);
+
+let activeTip;
+function hideTip() {
+  if (!activeTip) return;
+  activeTip.hidden = true;
+  activeTip = null;
+}
+
+for (const tip of document.querySelectorAll("dialog [role=tooltip]")) {
+  const button = el("button", "info-button");
+  button.type = "button";
+  button.setAttribute("aria-label", tip.dataset.label + "说明");
+  button.setAttribute("aria-describedby", tip.id);
+  button.append(icon("info-icon"));
+  tip.before(button);
+  const show = () => {
+    if (activeTip === tip) return;
+    hideTip();
+    activeTip = tip;
+    tip.hidden = false;
+    const box = button.getBoundingClientRect();
+    const left = box.left + (box.width - tip.offsetWidth) / 2;
+    tip.style.left = Math.max(8, Math.min(left, innerWidth - tip.offsetWidth - 8)) + "px";
+    tip.style.top = (box.bottom + tip.offsetHeight + 8 <= innerHeight
+      ? box.bottom : Math.max(8, box.top - tip.offsetHeight)) + "px";
+  };
+  button.onpointerenter = event => { if (event.pointerType === "mouse") show(); };
+  button.onfocus = () => { if (button.matches(":focus-visible")) show(); };
+  button.onclick = show;
+  button.onblur = () => { if (activeTip === tip) hideTip(); };
+  button.onpointerleave = event => {
+    if (event.pointerType === "mouse" && activeTip === tip && !tip.contains(event.relatedTarget) &&
+        !button.matches(":focus-visible")) hideTip();
+  };
+  tip.onpointerleave = event => {
+    if (activeTip === tip && !button.contains(event.relatedTarget) && !button.matches(":focus-visible")) hideTip();
+  };
+}
+document.addEventListener("keydown", event => {
+  if (activeTip && event.key === "Escape") {
+    event.preventDefault();
+    hideTip();
+  }
+});
+document.addEventListener("pointerdown", event => {
+  if (activeTip && !event.target.closest(".info-button, [role=tooltip]")) hideTip();
+});
+document.addEventListener("scroll", hideTip, true);
+document.addEventListener("close", hideTip, true);
+window.addEventListener("resize", hideTip);
+
 const settingsDialog = $("settings-dialog");
 let settingsSession;
 
-async function workRequest(path, expectedMode, body, signal) {
-  const data = await consoleRequest(path, expectedMode, body, signal);
-  if (data.mode !== expectedMode) throw Error("运行模式已切换，请重新打开。");
+async function workRequest(path, body, signal) {
+  const data = await consoleRequest(path, body, signal);
+  if (data.mode !== mode) throw Error("工作站响应异常，请刷新后重试。");
   return data;
 }
 
@@ -1365,19 +1554,22 @@ async function refreshChoices() {
   const controller = choiceRequest = new AbortController();
   const menu = $("new-phone");
   if (promptBox.value && menu.value) draftSerial = menu.value;
-  const active = () => controller === choiceRequest && mode === "live";
+  const active = () => controller === choiceRequest;
   choiceHint = "正在查找已授权手机…";
   renderDestination();
   controls();
   try {
-    const data = await workRequest("/api/phones", mode, null,
+    const data = await workRequest("/api/phones", null,
       AbortSignal.any([controller.signal, AbortSignal.timeout(15000)]));
     if (!active()) return;
+    updateMirrorDevices(data);
     const phones = phoneOptions(data, menu, true);
     // Never switch from an explicitly chosen device to a different one after a disconnect.
-    const serial = draftSerial || data.default_serial;
+    const serial = draftSerial || data.default_serial ||
+      (newTarget === "android" ? phones[0]?.serial : "");
     menu.value = phones.some(p => p.serial === serial) ? serial : "";
-    choiceHint = data.error || (!phones.length ? "没有在线手机。点击「管理手机」查看连接步骤。" :
+    choiceHint = data.error || (remoteView ? "请选择已授权的在线手机。连接设备请在电脑端操作。" :
+      !phones.length ? "没有在线手机。点击「管理手机」查看连接步骤。" :
       serial ? "原手机未在线，请重新选择已授权手机。" : "请选择已授权手机，或到「管理手机」设置默认设备。");
   } catch (error) {
     if (!active()) return;
@@ -1393,7 +1585,11 @@ async function refreshChoices() {
 }
 
 $("new-target").onchange = event => {
-  if (current || mode !== "live") return;
+  if (current || !ready) return;
+  if (pendingFiles.length && event.target.value !== "windows") {
+    $("new-target").querySelector("input").checked = true;
+    return message("附件只支持 Windows 任务。请先移除附件再切换设备。");
+  }
   showNewest = false;
   newTarget = event.target.value;
   if (newTarget !== "windows") return refreshChoices();
@@ -1408,7 +1604,10 @@ $("new-phone").onchange = () => {
   controls();
 };
 $("new-refresh").onclick = refreshChoices;
-$("new-manage").onclick = () => $("settings-open").click();
+$("new-manage").onclick = () => {
+  $("settings-open").click();
+  if (settingsDialog.open) $("phone-settings").open = true;
+};
 
 function settingsFeedback(id, text, error = false) {
   const node = $(id + "-feedback");
@@ -1418,30 +1617,266 @@ function settingsFeedback(id, text, error = false) {
 }
 
 function settingsActive(session) {
-  return settingsDialog.open && session === settingsSession && mode === session.mode;
+  return settingsDialog.open && session === settingsSession;
 }
 
-async function updateBar(changes) {
-  const session = settingsSession, bar = $("bar-enabled"), preview = $("preview-enabled");
-  bar.disabled = preview.disabled = true;
+$("remote-logout").onclick = async () => {
+  $("remote-logout").disabled = true;
+  try {
+    await consoleRequest("/api/logout", {}, AbortSignal.timeout(10000));
+    location.replace("/");
+  } catch (error) {
+    $("remote-logout").disabled = false;
+    message("无法确认已退出，请检查网络。也可以在电脑端更换访问码。");
+    refresh();
+  }
+};
+
+let tunnelPoll, codeTimeout, tunnelRequest;
+let tunnelInfo = null;
+
+function tunnelKind() {
+  return $("tunnel-fixed").hidden ? "quick" : "named";
+}
+
+function tunnelEdited() {
+  if (!tunnelInfo) return false;
+  const kind = tunnelKind();
+  return kind !== tunnelInfo.kind || (kind === "named" && (
+    $("tunnel-hostname").value.trim() !== tunnelInfo.hostname ||
+    !!$("tunnel-token").value || $("tunnel-auto").checked !== tunnelInfo.auto_start
+  ));
+}
+
+function refreshTunnelForm() {
+  if (!tunnelInfo) return;
+  const data = tunnelInfo, named = tunnelKind() === "named", dirty = tunnelEdited();
+  const saved = named && data.has_token && $("tunnel-hostname").value.trim().toLowerCase() === data.hostname;
+  $("tunnel-quick").setAttribute("aria-pressed", String(!named));
+  $("tunnel-named").setAttribute("aria-pressed", String(named));
+  $("tunnel-hostname").required = named;
+  $("tunnel-token").required = named && !saved;
+  $("tunnel-token").placeholder = saved ? "已加密保存，留空沿用" : "粘贴 eyJ… 开头的令牌";
+  $("tunnel-edit-actions").hidden = !dirty && !(named && data.has_token) && !data.invalid;
+  $("clear-tunnel").hidden = !data.has_token && !data.invalid;
+  $("cancel-tunnel-edit").hidden = $("save-tunnel").hidden = !dirty;
+  $("tunnel-start").disabled = !data.available || dirty || data.invalid || data.installing;
+  $("tunnel-policy").textContent = dirty ? "保存后可开启，保存不会自动连接"
+    : !named ? "每次开启生成新网址和访问码"
+    : data.auto_start ? "手动关闭后不再自动恢复" : "固定网址 · 重启后需手动开启";
+}
+
+function restoreTunnelForm() {
+  if (!tunnelInfo) return;
+  $("tunnel-fixed").hidden = tunnelInfo.kind !== "named";
+  $("tunnel-hostname").value = tunnelInfo.hostname || "";
+  $("tunnel-token").value = "";
+  $("tunnel-auto").checked = !!tunnelInfo.auto_start;
+  refreshTunnelForm();
+}
+
+for (const kind of ["quick", "named"]) {
+  $("tunnel-" + kind).onclick = () => {
+    $("tunnel-fixed").hidden = kind !== "named";
+    if (kind === "quick") $("tunnel-token").value = "";
+    refreshTunnelForm();
+  };
+}
+$("tunnel-form").oninput = refreshTunnelForm;
+$("cancel-tunnel-edit").onclick = restoreTunnelForm;
+$("tunnel-form").onsubmit = event => {
+  event.preventDefault();
+  if (tunnelEdited()) updateTunnel("save");
+};
+$("clear-tunnel").onclick = () => {
+  if (window.confirm("清除本机保存的域名、隧道令牌和固定访问码？Cloudflare 上的隧道和 DNS 记录会保留。")) {
+    updateTunnel("clear");
+  }
+};
+$("tunnel-install-button").onclick = () => updateTunnel("install");
+$("copy-origin").onclick = async () => {
+  try {
+    await navigator.clipboard.writeText($("tunnel-origin").textContent);
+    settingsFeedback("tunnel", "已复制 HTTP 服务地址。");
+  } catch {
+    settingsFeedback("tunnel", "请手动复制 HTTP 服务地址。", true);
+  }
+};
+
+function hideCode() {
+  clearTimeout(codeTimeout);
+  $("tunnel-code").value = "";
+  $("reveal-code").textContent = "查看";
+  $("copy-code").hidden = true;
+}
+
+function resetTunnelPanel() {
+  clearTimeout(tunnelPoll);
+  tunnelRequest?.abort();
+  tunnelRequest = null;
+  tunnelInfo = null;
+  $("tunnel-form").hidden = true;
+  $("tunnel-token").value = $("tunnel-hostname").value = "";
+  $("tunnel-fixed").hidden = true;
+  hideCode();
+  $("tunnel-credentials").hidden = $("tunnel-install").hidden = true;
+  $("tunnel-url").value = "";
+  $("tunnel-qr").removeAttribute("src");
+  $("tunnel-stop").hidden = $("rotate-code").hidden = true;
+  $("tunnel-start").hidden = false;
+  $("tunnel-start").disabled = true;
+  settingsFeedback("tunnel", "");
+}
+
+async function updateTunnel(action = "") {
+  const panel = $("tunnel-settings");
+  if (remoteView || !panel.open || !settingsDialog.open) return;
+  clearTimeout(tunnelPoll);
+  tunnelRequest?.abort();
+  const controller = tunnelRequest = new AbortController();
+  const buttons = panel.querySelectorAll("button");
+  if (action) {
+    $("tunnel-fields").disabled = true;
+    for (const button of buttons) button.disabled = true;
+  }
+  if (["stop", "rotate"].includes(action)) hideCode();
+  if (!supportsUploads) {
+    settingsFeedback("tunnel", "请先重启工作站以启用远程访问。", true);
+    return;
+  }
+  let starting = false;
+  try {
+    const payload = action ? {action} : null;
+    if (action === "save" || action === "start") payload.kind = tunnelKind();
+    if (action === "save" && payload.kind === "named") {
+      payload.hostname = $("tunnel-hostname").value.trim();
+      payload.token = $("tunnel-token").value.trim();
+      payload.auto_start = $("tunnel-auto").checked;
+    }
+    const data = await workRequest("/api/tunnel", payload,
+      AbortSignal.any([controller.signal, AbortSignal.timeout(12000)]));
+    if (controller !== tunnelRequest) return;
+    const online = data.state === "online", off = data.state === "off";
+    const editing = tunnelEdited();
+    const installed = tunnelInfo?.installing && data.available && !data.installing;
+    const {code, qr, ...info} = data;
+    tunnelInfo = info;
+    starting = data.state === "starting" || data.state === "stopping" || data.installing;
+    for (const button of buttons) button.disabled = false;
+    $("tunnel-indicator").hidden = off;
+    $("tunnel-state").textContent = off ? "已关闭" : online ? "已开启" : "切换中";
+    $("tunnel-start").hidden = !off;
+    $("tunnel-stop").hidden = off;
+    $("tunnel-stop").disabled = data.state === "stopping";
+    $("tunnel-install").hidden = data.available && !data.installing;
+    $("install-label").textContent = data.installing ? "正在安装 cloudflared…" : "远程访问需要 cloudflared";
+    $("tunnel-install-button").hidden = !data.can_install;
+    $("tunnel-install-button").disabled = data.installing;
+    $("tunnel-form").hidden = !off || !data.kind;
+    $("tunnel-fields").disabled = !off;
+    $("tunnel-origin").textContent = data.origin_url || "";
+    if (!editing || !off || action === "save" || action === "clear") restoreTunnelForm();
+    else refreshTunnelForm();
+    $("rotate-code").hidden = $("tunnel-credentials").hidden = !online;
+    if (!online || $("tunnel-url").value !== data.url) hideCode();
+    $("tunnel-url").value = data.url || "";
+    if (online && $("tunnel-qr").getAttribute("src") !== qr) $("tunnel-qr").src = qr;
+    if (!online) $("tunnel-qr").removeAttribute("src");
+    if (code) {
+      clearTimeout(codeTimeout);
+      $("tunnel-code").value = code;
+      $("reveal-code").textContent = "隐藏";
+      $("copy-code").hidden = false;
+      codeTimeout = setTimeout(hideCode, 60000);
+    }
+    const hint = !data.kind ? "请先重启工作站以启用固定域名设置。"
+      : data.state === "starting" ? "正在连接 Cloudflare，请稍候…"
+      : data.state === "stopping" ? "正在关闭远程访问…"
+      : installed ? "cloudflared 安装完成。"
+      : action === "save" ? "已保存。点击「开启远程访问」开始连接。"
+      : action === "clear" ? "已清除本机固定配置。"
+      : action === "rotate" ? "已更换访问码，原有远程登录已失效。"
+      : online && data.kind === "named" ? "隧道已连接，请扫码确认域名路由。更换访问码会让所有远程设备退出。"
+      : online ? "二维码只含网址。登录有效期为 8 小时，更换访问码会让所有远程设备退出。" : "";
+    settingsFeedback("tunnel", data.error || hint, !!data.error);
+  } catch (error) {
+    if (controller !== tunnelRequest) return;
+    hideCode();
+    settingsFeedback("tunnel", error.message, true);
+    for (const button of buttons) button.disabled = false;
+    $("tunnel-fields").disabled = tunnelInfo?.state !== "off";
+    refreshTunnelForm();
+    if (!tunnelInfo) $("tunnel-start").disabled = true;
+  } finally {
+    if (controller === tunnelRequest) {
+      tunnelRequest = null;
+      tunnelPoll = setTimeout(() => updateTunnel(), starting ? 1000 : 6000);
+    }
+  }
+}
+
+$("tunnel-indicator").onclick = () => {
+  drawer(false);
+  $("settings-open").click();
+  $("tunnel-settings").open = true;
+};
+$("tunnel-settings").ontoggle = () => {
+  resetTunnelPanel();
+  if ($("tunnel-settings").open) updateTunnel();
+};
+$("tunnel-start").onclick = () => updateTunnel("start");
+$("tunnel-stop").onclick = () => updateTunnel("stop");
+$("reveal-code").onclick = () => $("tunnel-code").value ? hideCode() : updateTunnel("reveal");
+$("rotate-code").onclick = () => {
+  if (window.confirm("更换访问码会立即退出所有远程登录。确定更换吗？")) updateTunnel("rotate");
+};
+for (const key of ["url", "code"]) {
+  $("copy-" + key).onclick = async () => {
+    const field = $("tunnel-" + key);
+    if (!field.value) return;
+    try {
+      await navigator.clipboard.writeText(field.value);
+      settingsFeedback("tunnel", key === "url" ? "已复制网址。" : "已复制访问码，请妥善保管。");
+    } catch {
+      field.select();
+      settingsFeedback("tunnel", "已选中内容，请手动复制。", true);
+    }
+  };
+}
+
+const barSwitch = $("bar-enabled");
+barSwitch.onclick = async () => {
+  if (switchingBar || !ready) return;
+  switchingBar = barSwitch.disabled = true;
+  try {
+    const enabled = barSwitch.getAttribute("aria-checked") !== "true";
+    const data = await workRequest("/api/workstation", {bar_enabled: enabled}, AbortSignal.timeout(15000));
+    barSwitch.setAttribute("aria-checked", String(data.bar_enabled));
+  } catch (error) {
+    message(error.message);
+  } finally {
+    switchingBar = false;
+    barSwitch.disabled = !ready;
+    refresh();
+  }
+};
+
+async function updatePreview(changes) {
+  const session = settingsSession, preview = $("preview-enabled");
+  preview.disabled = true;
   settingsFeedback("bar", changes ? "正在应用…" : "正在读取…");
   try {
-    const data = await workRequest("/api/workstation", session.mode, changes,
+    const data = await workRequest("/api/workstation", changes,
       AbortSignal.any([session.controller.signal, AbortSignal.timeout(15000)]));
     if (!settingsActive(session)) return;
-    bar.checked = session.bar = data.bar_enabled;
     preview.checked = session.preview = data.preview_enabled ?? true;
-    const result = changes?.preview_enabled !== undefined
-      ? (preview.checked ? "已开启悬浮条上方的思考预览。" : "已关闭悬浮条上方的思考预览。")
-      : (bar.checked ? "已显示悬浮条。" : "已关闭悬浮条。");
-    settingsFeedback("bar", changes ? result : "");
+    settingsFeedback("bar", "");
   } catch (error) {
     if (!settingsActive(session)) return;
-    bar.checked = !!session.bar;
     preview.checked = !!session.preview;
     settingsFeedback("bar", error.message, true);
   } finally {
-    if (settingsActive(session)) bar.disabled = preview.disabled = session.bar === undefined;
+    if (settingsActive(session)) preview.disabled = session.preview === undefined;
   }
 }
 
@@ -1449,7 +1884,7 @@ function phoneCard(phone, isDefault, session) {
   const serial = phone.serial;
   const title = el("div", "phone-heading");
   const online = phone.state === "device";
-  const state = online ? "在线" : phone.state === "unauthorized" ? "未授权 · 请在手机确认" : "离线";
+  const state = online ? "在线" : phone.state === "unauthorized" ? "未授权" : "离线";
   title.append(el("strong", "", (isDefault ? "默认 · " : "") + (phone.model || "Android")),
     el("span", online ? "completed" : "phone-state", state));
   const card = el("form", "phone-card");
@@ -1476,15 +1911,26 @@ function phoneCard(phone, isDefault, session) {
       {action: "default", serial, alias: alias.value.trim()});
     row.append(choose);
   }
-  if (phone.remembered) {
-    const forget = el("button", "stop", "忘记");
-    forget.type = "button";
-    forget.onclick = () => {
-      if (window.confirm("忘记手机 " + serial + "？只移除本机记录，不会撤销手机上的 USB 调试授权。")) {
-        updatePhones({action: "forget", serial});
+  if (online && /^(?:10\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.)[\d.]+:\d+$/.test(serial)) {
+    const disconnect = el("button", "stop", "断开");
+    disconnect.type = "button";
+    disconnect.onclick = () => {
+      if (window.confirm("断开 " + serial + " 的无线连接？本机记录和手机授权会保留。")) {
+        updatePhones({action: "disconnect", serial});
       }
     };
-    row.append(forget);
+    title.append(disconnect);
+  }
+  if (!online || phone.remembered) {
+    const remove = el("button", "stop", online ? "删除记录" : "删除");
+    remove.type = "button";
+    remove.onclick = () => {
+      const note = online ? "当前连接会保留。" : "设备再次上线后会重新显示。";
+      if (window.confirm("删除 " + serial + " 的本机记录？" + note + "不会撤销手机上的调试授权。")) {
+        updatePhones({action: "remove", serial});
+      }
+    };
+    title.append(remove);
   }
   card.append(title, el("code", "", serial), row);
   return card;
@@ -1498,19 +1944,19 @@ async function updatePhones(body) {
   session.busy = $("phone-fields").disabled = true;
   settingsFeedback(view, body ? "正在提交…" : "正在读取设备…");
   try {
-    const data = await workRequest("/api/phones", session.mode, body,
+    const data = await workRequest("/api/phones", body,
       AbortSignal.any([session.controller.signal, AbortSignal.timeout(30000)]));
     if (!settingsActive(session)) return;
     const devices = data.devices || [];
+    updateMirrorDevices(data);
     if (body?.serial) session.aliases.delete(body.serial);
     $("phone-list").replaceChildren(...devices.map(p => phoneCard(p, p.serial === data.default_serial, session)));
     const count = devices.filter(p => p.state === "device").length;
-    if (!session.loaded) $("usb-help").open = !count;
     session.loaded = true;
-    const issue = data.error || (!data.adb_available ? "未找到 ADB，请按上方步骤安装。" : "");
+    const issue = data.error || (!data.adb_available ? "未找到 ADB，请检查 Platform-Tools。" : "");
     const result = {remember: "手机已记住。", default: data.default_serial ? "已设为默认手机。" : "已取消默认手机。",
-      forget: "已移除本机记录。", pair: "配对完成。请使用连接端口连接手机。", connect: "已连接，请核对设备列表。"};
-    const status = devices.length ? count + " 台在线，共 " + devices.length + " 台设备。" : "未发现设备，请连接手机后刷新。";
+      remove: "本机记录已删除。", disconnect: "已断开无线连接。", pair: "已配对。", connect: "已连接。"};
+    const status = devices.length ? count + " 台在线，共 " + devices.length + " 台设备" : "未发现设备";
     settingsFeedback("phones", issue || (body && !wireless ? result[body.action] : "") + status, !!issue);
     settingsFeedback("wireless", wireless ? result[body.action] : "");
   } catch (error) {
@@ -1520,29 +1966,95 @@ async function updatePhones(body) {
   }
 }
 
+function cancelPhoneQr(id) {
+  if (id) workRequest("/api/phones", {action: "qr_cancel", session: id}, AbortSignal.timeout(5000))
+    .catch(() => {}); // An unreachable workstation will expire the code itself.
+}
+
+function stopPhoneQr(text = "", error = false) {
+  const qr = settingsSession?.qr;
+  if (!qr) return;
+  settingsSession.qr = null;
+  clearTimeout(qr.timer);
+  clearTimeout(qr.expiry);
+  qr.controller.abort();
+  cancelPhoneQr(qr.id);
+  $("qr-start").hidden = false;
+  $("qr-cancel").hidden = $("pair-qr").hidden = true;
+  $("qr-panel").hidden = !text;
+  $("pair-qr").removeAttribute("src");
+  settingsFeedback("qr", text, error);
+}
+
+$("qr-start").onclick = async () => {
+  const session = settingsSession;
+  const qr = session.qr = {controller: new AbortController()};
+  const active = () => settingsActive(session) && session.qr === qr;
+  $("wireless-help").open = false;
+  $("qr-panel").hidden = false;
+  $("qr-start").hidden = true;
+  $("qr-cancel").hidden = false;
+  settingsFeedback("qr", "正在生成二维码…");
+  const poll = async () => {
+    if (!active()) return;
+    try {
+      const data = await workRequest("/api/phones", {action: "qr_poll", session: qr.id},
+        AbortSignal.any([qr.controller.signal, AbortSignal.timeout(25000)]));
+      if (!active()) return;
+      if (!data.paired) {
+        qr.timer = setTimeout(poll, 1500);
+        return;
+      }
+      qr.id = null;
+      stopPhoneQr("配对成功");
+      // ADB auto-connect runs asynchronously after successful pairing.
+      setTimeout(() => { if (settingsActive(session)) updatePhones(); }, 1000);
+    } catch (error) {
+      if (active()) stopPhoneQr(error.message, true);
+    }
+  };
+  try {
+    const data = await workRequest("/api/phones", {action: "qr_start"}, AbortSignal.timeout(8000));
+    if (!active()) return cancelPhoneQr(data.session);
+    qr.id = data.session;
+    $("pair-qr").src = data.qr;
+    $("pair-qr").hidden = false;
+    settingsFeedback("qr", "等待「无线调试」扫码 · " + data.expires_in / 60 + " 分钟内有效");
+    $("qr-panel").scrollIntoView({block: "nearest"});
+    qr.expiry = setTimeout(() => stopPhoneQr("二维码已过期，请重新扫码。"), data.expires_in * 1000);
+    qr.timer = setTimeout(poll, 1500);
+  } catch (error) {
+    if (active()) stopPhoneQr(error.message, true);
+  }
+};
+$("qr-cancel").onclick = () => stopPhoneQr();
+$("wireless-help").ontoggle = () => { if ($("wireless-help").open) stopPhoneQr(); };
+$("phone-settings").ontoggle = () => {
+  if (!$("phone-settings").open) stopPhoneQr();
+  else if (settingsDialog.open && !settingsSession.loaded) updatePhones();
+};
 $("settings-open").onclick = () => {
-  settingsSession = {mode, controller: new AbortController(), aliases: new Map()};
+  settingsSession = {controller: new AbortController(), aliases: new Map()};
   $("phone-list").replaceChildren();
-  $("bar-enabled").checked = $("preview-enabled").checked = $("wireless-help").open = false;
-  $("usb-help").open = true;
-  settingsFeedback("wireless", "");
-  settingsDialog.showModal();
-  settingsDialog.scrollTop = 0;
-  updateBar();
-  updatePhones();
+  $("qr-panel").hidden = true;
+  $("preview-enabled").checked = false;
+  for (const view of ["phones", "wireless", "qr"]) settingsFeedback(view, "");
+  openSettingsDialog(settingsDialog);
+  updatePreview();
 };
 $("settings-dismiss").onclick = () => settingsDialog.close();
 settingsDialog.onclose = () => {
   if (settingsDialog.open || !settingsSession) return;
+  resetTunnelPanel();
   if (location.hash === "#settings") history.replaceState(null, "", "#new");
+  stopPhoneQr();
   settingsSession.controller.abort();
   settingsSession = null;
   $("pair-form").reset();
   $("connect-form").reset();
-  if (!current && mode === "live" && newTarget !== "windows") refreshChoices();
+  if (!current && ready && newTarget !== "windows") refreshChoices();
 };
-$("bar-enabled").onchange = () => updateBar({bar_enabled: $("bar-enabled").checked});
-$("preview-enabled").onchange = () => updateBar({preview_enabled: $("preview-enabled").checked});
+$("preview-enabled").onchange = () => updatePreview({preview_enabled: $("preview-enabled").checked});
 $("phones-refresh").onclick = () => updatePhones();
 for (const action of ["pair", "connect"]) {
   $(action + "-form").onsubmit = event => {
@@ -1560,7 +2072,7 @@ const schedulesDialog = $("schedules-dialog");
 let schedulesSession;
 
 function schedulesActive(session) {
-  return session === schedulesSession && schedulesDialog.open && mode === session.mode;
+  return session === schedulesSession && schedulesDialog.open;
 }
 
 function scheduleStamp(value) {
@@ -1630,7 +2142,7 @@ async function requestSchedules(body, poll = false) {
   $("schedule-fields").disabled = $("schedules-overview").inert = !!body;
   if (!poll) settingsFeedback("schedules", body ? "正在提交…" : "正在读取定时任务…");
   try {
-    const data = await workRequest("/api/schedules", session.mode, body,
+    const data = await workRequest("/api/schedules", body,
       AbortSignal.any([controller.signal, AbortSignal.timeout(15000)]));
     if (!active()) return;
     const items = data.schedules;
@@ -1679,7 +2191,7 @@ async function schedulePhones() {
   const session = schedulesSession;
   session.phones?.abort();
   const phone = $("schedule-phone");
-  const hidden = mode !== "live" || $("schedule-target").value === "windows";
+  const hidden = $("schedule-target").value === "windows";
   $("schedule-phone-row").hidden = $("schedule-phones").hidden = $("schedule-phone-info").hidden = hidden;
   $("schedule-save").disabled = false;
   phone.disabled = hidden;
@@ -1690,7 +2202,7 @@ async function schedulePhones() {
   $("schedule-phone-info").textContent = "正在读取已授权手机…";
   phone.disabled = $("schedule-save").disabled = true;
   try {
-    const data = await workRequest("/api/phones", mode, null,
+    const data = await workRequest("/api/phones", null,
       AbortSignal.any([controller.signal, AbortSignal.timeout(15000)]));
     if (!active()) return;
     const phones = phoneOptions(data, phone, true);
@@ -1735,13 +2247,6 @@ function editSchedule(item = {}) {
   $("schedule-interval").value = item.interval_minutes || 60;
   for (const day of $("schedule-days").querySelectorAll("input")) day.checked = !!item.weekdays?.includes(+day.value);
   $("schedule-enabled").checked = item.enabled ?? true;
-  $("schedule-local").hidden = mode === "live";
-  $("schedule-live").hidden = $("schedule-text").disabled = mode !== "live";
-  if (mode === "local") {
-    const buttons = $("shortcuts").querySelectorAll("button");
-    $("schedule-command").replaceChildren(...Array.from(buttons, b => el("option", "", b.textContent)));
-    $("schedule-command").value = item.text || buttons[0].textContent;
-  }
   $("schedule-text").value = item.text || "";
   $("schedule-target").value = item.target || "windows";
   scheduleTiming();
@@ -1752,7 +2257,7 @@ function editSchedule(item = {}) {
 
 $("schedules-mobile").onclick = $("schedules-open").onclick = () => {
   drawer(false);
-  schedulesSession = {mode, expanded: new Set()};
+  schedulesSession = {expanded: new Set()};
   $("schedule-summary").textContent = "";
   $("schedule-list").replaceChildren();
   $("schedule-form").hidden = true;
@@ -1791,11 +2296,11 @@ $("schedule-form").onsubmit = event => {
   const weekdays = frequency === "weekly"
     ? Array.from($("schedule-days").querySelectorAll("input:checked"), day => +day.value) : [];
   if (frequency === "weekly" && !weekdays.length) return scheduleError("请至少选择一个执行日。");
-  const target = mode === "live" ? $("schedule-target").value : "windows";
+  const target = $("schedule-target").value;
   scheduleError("");
   requestSchedules({
     action: "save", id: schedulesSession.id, name: $("schedule-name").value.trim(),
-    text: mode === "live" ? $("schedule-text").value.trim() : $("schedule-command").value,
+    text: $("schedule-text").value.trim(),
     frequency, weekdays, date: frequency === "once" ? $("schedule-date").value : "",
     time: frequency === "interval" ? "" : $("schedule-time").value,
     interval_minutes: frequency === "interval" ? $("schedule-interval").valueAsNumber : undefined,
@@ -1832,7 +2337,20 @@ function modelOptions() {
     local ? "本机回环地址支持无密钥连接。" : "远程模型需要密钥，仅发送到上方指定的接口。";
 }
 
-function modelSettings(data) {
+function selectProfile(id) {
+  const session = modelSession, select = $("model-profile");
+  const data = session.profiles.find(item => item.id === id) ||
+    {base_url: "", model: "", record_reasoning: true, has_token: false};
+  select.replaceChildren(...session.profiles.map(item => new Option(
+    (item.id === session.activeId ? "当前 · " : "") + item.model + " · " + item.base_url, item.id
+  )));
+  if (!id) select.add(new Option("新配置", ""));
+  select.value = session.id = id;
+  session.dirty = false;
+  $("profile-add").disabled = !id;
+  $("profile-delete").hidden = !id || id === session.activeId;
+  $("model-save").textContent = !id ? "保存并启用" : id === session.activeId ? "保存配置" : "启用模型";
+  modelFeedback("");
   $("model-url").value = data.base_url;
   $("model-id").value = data.model;
   $("model-token").value = "";
@@ -1841,11 +2359,7 @@ function modelSettings(data) {
   modelSession.endpoint = modelEndpoint();
   modelSession.hasToken = data.has_token;
   modelSession.loaded = true;
-  $("model-mode").textContent = (mode === "live" ? "模型模式" : "本地模式") +
-    (data.configured ? " · 已配置" : " · 未配置");
-  $("model-info").textContent = mode === "live"
-    ? "请在队列空闲时保存。新配置将在保存后立即生效。"
-    : "本地模式仅保存配置。运行 start-live.bat 后即可使用模型。";
+  $("model-state").textContent = !id ? "新增" : id === session.activeId ? "使用中" : "未启用";
   modelOptions();
 }
 
@@ -1856,22 +2370,22 @@ function modelFeedback(text, error = false) {
 
 async function modelRequest(action) {
   const session = modelSession, test = action === "test", save = action === "save";
+  const deleting = action === "delete";
   if (test || save) {
     modelOptions();
     if (!$("model-form").reportValidity()) return;
   }
   const controller = session.controller = new AbortController();
-  const active = () => modelDialog.open && modelSession === session &&
-    session.controller === controller && session.mode === mode;
+  const active = () => modelDialog.open && modelSession === session && session.controller === controller;
   const timeout = setTimeout(() => controller.abort(), test ? 120000 : 15000);
   $("model-fields").disabled = $("model-test").disabled = $("model-save").disabled = true;
-  modelFeedback(test ? "正在测试模型…" : save ? "正在保存…" : "正在读取模型配置…");
+  modelFeedback(test ? "正在测试模型…" : deleting ? "正在删除…" : save ? "正在保存…" : "正在读取模型配置…");
   try {
-    const response = await fetch(test ? "/api/model/test" : "/api/model", {
-      method: test || save ? "POST" : "GET",
-      headers: {"X-AllRound": "1", "X-AllRound-Mode": session.mode, "Content-Type": "application/json"},
-      body: test || save ? JSON.stringify({
-        base_url: modelEndpoint(), model: $("model-id").value.trim(), token: $("model-token").value.trim(),
+    const response = await fetch(test ? "/api/model/test?profiles=1" : "/api/model?profiles=1", {
+      method: test || save || deleting ? "POST" : "GET",
+      headers: {"X-AllRound": "1", "X-AllRound-Mode": mode, "Content-Type": "application/json"},
+      body: deleting ? JSON.stringify({profile_id: session.id, delete: true}) : test || save ? JSON.stringify({
+        profile_id: session.id, base_url: modelEndpoint(), model: $("model-id").value.trim(), token: $("model-token").value.trim(),
         record_reasoning: $("model-reasoning").checked, clear_token: $("model-clear").checked,
       }) : undefined,
       signal: controller.signal, cache: "no-store", redirect: "error",
@@ -1882,16 +2396,18 @@ async function modelRequest(action) {
       modelFeedback(data.error || "操作失败，请检查模型设置。", true);
     } else if (test) {
       modelFeedback(data.message + " 此次测试未保存配置。");
-    } else if (data.mode !== session.mode) {
-      modelFeedback("运行模式发生变化，请重新打开配置。", true);
+    } else if (data.mode !== mode) {
+      modelFeedback("工作站响应异常，请重新打开配置。", true);
     } else {
-      modelSettings(data);
-      modelFeedback(save ? (mode === "live" ? "已保存，模型配置已生效。" : "模型配置已保存。") :
-        data.warning || "", Boolean(data.warning));
-      if (save && mode === "live") {
-        $("model-name").textContent = $("model-name").title = data.model;
-        refresh();
+      if (!Array.isArray(data.profiles)) {
+        modelFeedback("请重启工作站以使用多模型配置。", true);
+        return;
       }
+      session.profiles = data.profiles;
+      session.activeId = data.active_id;
+      selectProfile(session.activeId);
+      modelFeedback(data.warning || (deleting ? "已删除配置。" : save ? "已保存，模型配置已生效。" : ""), Boolean(data.warning));
+      if (save) refresh();
     }
   } catch {
     if (active()) modelFeedback(save
@@ -1906,12 +2422,13 @@ async function modelRequest(action) {
 }
 
 $("configure").onclick = () => {
-  modelSession = {mode};
+  modelSession = {};
+  $("model-profile").replaceChildren();
+  $("profile-delete").hidden = true;
   $("model-form").reset();
-  $("model-mode").textContent = $("model-info").textContent = $("model-token-hint").textContent = "";
+  $("model-state").textContent = $("model-token-hint").textContent = "";
   $("model-clear-row").hidden = true;
-  modelDialog.showModal();
-  modelDialog.scrollTop = 0;
+  openSettingsDialog(modelDialog);
   modelRequest("load");
 };
 $("model-dismiss").onclick = () => modelDialog.close();
@@ -1922,7 +2439,27 @@ modelDialog.onclose = () => {
   modelSession = null;
   $("model-form").reset();
 };
+function switchDraft(id) {
+  if (modelSession.dirty && !confirm("放弃这套配置尚未保存的修改？")) {
+    $("model-profile").value = modelSession.id;
+    return;
+  }
+  selectProfile(id);
+}
+
+$("model-profile").onchange = event => switchDraft(event.target.value);
+$("profile-add").onclick = () => {
+  switchDraft("");
+  if (!modelSession.id) $("model-url").focus();
+};
+$("profile-delete").onclick = () => {
+  const label = $("model-profile").selectedOptions[0].text;
+  if (confirm("删除配置「" + label + "」及其已保存的密钥？")) modelRequest("delete");
+};
 $("model-form").oninput = event => {
+  if (event.target === $("model-profile")) return;
+  modelSession.dirty = true;
+  if (modelSession.id !== modelSession.activeId) $("model-save").textContent = "保存并启用";
   // A freshly typed key must never follow an edit to another service's URL.
   if (event.target === $("model-url")) $("model-token").value = "";
   modelFeedback("");
@@ -1944,8 +2481,7 @@ function attachmentLimit(input) {
 }
 
 function mailOptions() {
-  const live = mailSession.mode === "live";
-  const model = live && $("mail-model").checked;
+  const model = $("mail-model").checked;
   const saved = mailSession.saved;
   const sameAccount = $("mail-address").value.trim().toLowerCase() === saved.address;
   const sameServer = sameAccount && $("mail-host").value.trim() === saved.host &&
@@ -1953,18 +2489,13 @@ function mailOptions() {
     $("mail-smtp-port").valueAsNumber === saved.smtp_port;
   $("mail-password").placeholder = saved.has_password && sameServer ? "已保存，留空沿用" : "邮箱提供的客户端授权码";
   const hasCode = sameAccount && saved.has_code;
-  $("mail-model").disabled = !live;
-  $("mail-model-hint").textContent = live
-    ? "白名单发件人可通过模型查看并操作当前 Windows 桌面及所选手机。"
-    : "本地模式只执行内置指令。运行 start-live.bat 后可单独设置模型模式。";
   $("mail-phone").hidden = !model;
   $("mail-attachments").disabled = !model;
   if (!model) $("mail-attachments").checked = false;
   $("mail-file-limits").hidden = !$("mail-attachments").checked;
   const size = attachmentLimit($("mail-attachment-mb"));
   $("mail-encoded-size").textContent = size ? "满额附件编码后约 " + (size * 1.37).toFixed(1) + " MiB。" : "";
-  $("mail-code-hint").textContent = "可选。仅凭发件地址可能被冒用，建议设口令" +
-    (hasCode ? "。留空保留，输入 - 清除" : "");
+  $("mail-code").placeholder = hasCode ? "已保存，留空沿用，输入 - 清除" : "8–64 位英文字母、数字、下划线或连字符";
   const code = $("mail-code").value.trim();
   const useCode = code ? code !== "-" : hasCode;
   const prefix = useCode ? "[任务:口令]" : "[任务]";
@@ -1981,7 +2512,7 @@ function mailSettings(data) {
   $("mail-address").value = data.address;
   $("mail-password").value = $("mail-code").value = "";
   $("mail-senders").value = data.senders.join("\n");
-  $("mail-model").checked = data.mode === "live" && data.allow_model;
+  $("mail-model").checked = data.allow_model;
   $("mail-serial").value = data.serial || "";
   $("mail-reply").checked = data.reply;
   $("mail-attachments").checked = data.attachments;
@@ -2026,7 +2557,7 @@ async function mailRequest(action) {
   clearTimeout(session.timer);
   session.controller?.abort();
   const controller = session.controller = new AbortController();
-  const active = () => mailDialog.open && mailSession === session && session.controller === controller && session.mode === mode;
+  const active = () => mailDialog.open && mailSession === session && session.controller === controller;
   const timeout = setTimeout(() => controller.abort(), test || save ? 60000 : 8000);
   if (!poll) {
     $("mail-fields").disabled = $("mail-test").disabled = $("mail-save").disabled = true;
@@ -2036,7 +2567,7 @@ async function mailRequest(action) {
     const response = await fetch(test ? "/api/mail/test" : "/api/mail", {
       method: test || save ? "POST" : "GET",
       body: test || save ? JSON.stringify(mailPayload()) : undefined,
-      headers: {"X-AllRound": "1", "X-AllRound-Mode": session.mode, "Content-Type": "application/json"},
+      headers: {"X-AllRound": "1", "X-AllRound-Mode": mode, "Content-Type": "application/json"},
       signal: controller.signal, cache: "no-store", redirect: "error",
     });
     const data = await response.json();
@@ -2055,7 +2586,7 @@ async function mailRequest(action) {
       if (!poll) {
         mailSettings(data);
         session.loaded = true;
-        if (save) mailFeedback("已保存当前模式的邮件设置。");
+        if (save) mailFeedback("邮件设置已保存。");
       }
     }
   } catch {
@@ -2076,23 +2607,20 @@ async function mailRequest(action) {
 }
 
 $("mail-open").onclick = () => {
-  mailSession = {mode};
-  $("mail-mode").textContent = mode === "live" ? "模型模式 · 独立设置" : "本地模式 · 独立设置";
-  $("mail-servers").open = false;
+  mailSession = {};
   $("mail-status").textContent = "正在读取设置…";
   $("mail-result").textContent = "";
-  $("mail-device-info").textContent = "刷新可查看默认手机。请自行选择设备并保存。";
+  $("mail-device-info").textContent = "";
   $("mail-default").hidden = true;
   $("mail-devices").replaceChildren();
   $("mail-refresh").disabled = false;
-  mailDialog.showModal();
-  mailDialog.scrollTop = 0;
+  openSettingsDialog(mailDialog);
   mailRequest("load");
 };
 $("mail-dismiss").onclick = () => mailDialog.close();
 $("mail-refresh").onclick = () => refreshDevices("mail", mailSession);
 async function refreshDevices(prefix, session) {
-  const active = () => session.mode === mode && session === (prefix === "mail" ? mailSession : wechatSession);
+  const active = () => session === (prefix === "mail" ? mailSession : wechatSession);
   const info = $(prefix + "-device-info"), devicesList = $(prefix + "-devices");
   const button = $(prefix + "-refresh");
   const fill = $(prefix + "-default");
@@ -2101,7 +2629,7 @@ async function refreshDevices(prefix, session) {
   info.textContent = "正在查找 ADB 设备…";
   devicesList.replaceChildren();
   try {
-    const data = await workRequest("/api/phones", session.mode, null, AbortSignal.timeout(15000));
+    const data = await workRequest("/api/phones", null, AbortSignal.timeout(15000));
     if (!active()) return;
     const devices = phoneOptions(data, devicesList);
     const online = devices.some(p => p.serial === data.default_serial);
@@ -2185,8 +2713,7 @@ function wechatState(data, action) {
     scanned: "已扫码，请在微信中确认。",
     pin: "请完成微信验证码验证。",
     expired: "二维码已过期，请重新扫码。",
-  })[data.login] || (!data.bound ? "用本人微信扫码绑定 ClawBot。" :
-    data.enabled ? "自动执行已开启。" : "自动执行已关闭。勾选启用并保存后开始接收任务。");
+  })[data.login] || "";
   $("wechat-login").hidden = waiting;
   $("wechat-login").textContent = data.bound || data.login === "expired" ? "重新扫码" : "扫码绑定";
   $("wechat-cancel").hidden = !waiting;
@@ -2204,7 +2731,7 @@ function wechatState(data, action) {
 
 async function wechatRequest(action) {
   const session = wechatSession;
-  if (!session || session.mode !== "live" || session.sending || !wechatDialog.open) return;
+  if (!session || !ready || session.sending || !wechatDialog.open) return;
   const body = action ? {action} : undefined;
   if (action === "pin") {
     body.pin = $("wechat-pin").value.trim();
@@ -2224,7 +2751,7 @@ async function wechatRequest(action) {
   session.controller?.abort();
   const controller = session.controller = new AbortController();
   const active = () => wechatDialog.open && wechatSession === session &&
-    session.controller === controller && session.mode === mode;
+    session.controller === controller;
   const timeout = session.timer = setTimeout(() => controller.abort(), action ? 30000 : 8000);
   if (action) {
     session.sending = true;
@@ -2234,12 +2761,12 @@ async function wechatRequest(action) {
   try {
     const response = await fetch("/api/wechat", {
       method: action ? "POST" : "GET", body: JSON.stringify(body),
-      headers: {"X-AllRound": "1", "X-AllRound-Mode": session.mode, "Content-Type": "application/json"},
+      headers: {"X-AllRound": "1", "X-AllRound-Mode": mode, "Content-Type": "application/json"},
       cache: "no-store", redirect: "error", signal: controller.signal,
     });
     const data = await response.json();
     if (!active()) return;
-    if (!response.ok || data.mode !== session.mode) {
+    if (!response.ok || data.mode !== mode) {
       if (action) wechatFeedback(data.error || "操作失败，请检查微信状态。", true);
       else $("wechat-status").textContent = data.error || "暂时无法读取微信状态。";
       return;
@@ -2261,22 +2788,19 @@ async function wechatRequest(action) {
 }
 
 $("wechat-open").onclick = () => {
-  wechatSession = {mode};
-  $("wechat-local").hidden = mode === "live";
-  $("wechat-live").hidden = mode !== "live";
+  wechatSession = {};
   $("wechat-status").textContent = "正在读取微信状态…";
   $("wechat-fields").disabled = $("wechat-save").disabled = true;
   $("wechat-actions").hidden = $("wechat-settings").hidden = $("wechat-pin-form").hidden = true;
   $("wechat-login").hidden = $("wechat-cancel").hidden = $("wechat-unbind").hidden = true;
   $("wechat-owner").textContent = $("wechat-login-hint").textContent = $("wechat-result").textContent = "";
-  $("wechat-device-info").textContent = "刷新可查看默认手机。请自行选择设备并保存。";
+  $("wechat-device-info").textContent = "";
   $("wechat-default").hidden = true;
   $("wechat-devices").replaceChildren();
   $("wechat-refresh").disabled = false;
   wechatFeedback("");
-  wechatDialog.showModal();
-  wechatDialog.scrollTop = 0;
-  if (mode === "live") wechatRequest();
+  openSettingsDialog(wechatDialog);
+  wechatRequest();
 };
 $("wechat-dismiss").onclick = () => wechatDialog.close();
 wechatDialog.onclose = () => {
@@ -2348,6 +2872,33 @@ $("new-chat").onclick = () => {
 };
 $("open-side").onclick = () => drawer(true);
 $("close-side").onclick = $("shade").onclick = () => drawer(false);
+$("attach").onclick = () => {
+  showNewest = false;
+  filePicker.click();
+};
+filePicker.onchange = () => {
+  addFiles(filePicker.files);
+  filePicker.value = "";
+};
+promptBox.onpaste = event => {
+  if (!event.clipboardData?.files.length) return;
+  event.preventDefault();
+  addFiles(event.clipboardData.files, true);
+};
+$("composer").ondragover = event => {
+  if (!event.dataTransfer.types.includes("Files")) return;
+  event.preventDefault();
+  $("composer").classList.add("dropping");
+};
+$("composer").ondragleave = event => {
+  if (!$("composer").contains(event.relatedTarget)) $("composer").classList.remove("dropping");
+};
+$("composer").ondrop = event => {
+  $("composer").classList.remove("dropping");
+  if (!event.dataTransfer.files.length) return;
+  event.preventDefault();
+  addFiles(event.dataTransfer.files);
+};
 $("composer").onsubmit = event => {
   event.preventDefault();
   const text = promptBox.value.trim();
@@ -2383,11 +2934,18 @@ document.addEventListener("keydown", event => {
   else { quick(false); drawer(false); }
 });
 document.addEventListener("visibilitychange", () => {
-  if (document.hidden) clearTimeout(timer);
+  if (document.hidden) {
+    clearTimeout(timer);
+    hideCode();
+  }
   else refresh();
+});
+window.addEventListener("pageshow", event => {
+  if (remoteView && event.persisted) location.reload();
 });
 window.addEventListener("hashchange", fromHash);
 window.addEventListener("pagehide", () => {
+  stopPhoneQr();
   discardDetails();
   closeConversationPanel();
   if (schedulesDialog.open) schedulesDialog.close();

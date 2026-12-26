@@ -324,7 +324,7 @@ def test_mail_cursor_and_enqueue_rollback_and_restart(tmp_path):
 
 
 def test_mail_api_and_background_worker(tmp_path, inbox, monkeypatch):
-    settings = Settings(data_root=tmp_path)
+    settings = Settings(live=False, data_root=tmp_path)
     monkeypatch.setattr("allround.mail_service._INTERVAL", 0.05)
     engine = Engine()
     with TestClient(create_app(settings, engine=engine), base_url=BASE_URL, headers=HEADERS) as client:

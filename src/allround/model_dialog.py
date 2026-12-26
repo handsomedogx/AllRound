@@ -39,8 +39,6 @@ class ModelDialog:
         row = owner._frame(head)
         row.pack(fill="x")
         owner._label(row, "模型设置", 19, bold=True).pack(side="left")
-        mode = "模型模式" if self.mode == "live" else "本地模式"
-        owner._label(row, mode, 12, color="secondary").pack(side="left", padx=sp(10))
         owner._button(row, "刷新状态", self.refresh, kind="link").pack(side="right")
         self.status = owner._label(head, color="action", bold=True, anchor="w", width=1)
         self.status.pack(fill="x", pady=(sp(7), 0))
@@ -194,11 +192,7 @@ class ModelDialog:
 
     def _status(self, data):
         state = "已配置" if data["configured"] else "待配置"
-        if self.mode == "live":
-            detail = "工作站空闲时可保存，保存后立即生效"
-        else:
-            detail = "保存后运行 start-live.bat 启用模型"
-        self.status.configure(text=f"{state}  ·  {detail}")
+        self.status.configure(text=f"{state}  ·  保存后立即生效")
 
     def refresh(self):
         if self.closed or self.sending or self.loading:
@@ -279,10 +273,7 @@ class ModelDialog:
             else:
                 self._load(result)
                 self.owner._model_saved(result)
-                self._notice(
-                    "已保存并生效。" if self.mode == "live" else "已保存。运行 start-live.bat 后生效。",
-                    "emerald",
-                )
+                self._notice("已保存并生效。", "emerald")
 
         self.owner._async(
             partial(self.request, path, mode=self.mode, data=data), finish, lambda msg: finish(error=msg)

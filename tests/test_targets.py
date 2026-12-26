@@ -33,7 +33,7 @@ class Recorder:
 
 
 def console(tmp_path, engine, *, live=True):
-    settings = Settings(live=live, data_root=tmp_path)
+    settings = Settings(live=live, data_root=tmp_path, model="test" if live else "")
     return TestClient(
         create_app(settings, engine=engine),
         base_url=BASE_URL,

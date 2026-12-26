@@ -120,7 +120,7 @@ def _native(monkeypatch):
         assert dialog.win.winfo_height() < 720
         assert dialog.body.winfo_height() > dialog.body.master.winfo_height()
         _live(bar, dialog, request)
-        _local(bar, request)
+        _loopback(bar, request)
         assert not errors
     finally:
         root.destroy()
@@ -177,12 +177,12 @@ def _live(bar, dialog, request):
     assert bar.model_window is None
 
 
-def _local(bar, request):
-    bar.mode, bar.model = "local", None
+def _loopback(bar, request):
+    bar.model = None
     bar._preview.reset_mock()
     bar._open_model_window()
     local = bar.model_window
-    profile = {**PROFILE, "mode": "local", "base_url": "http://[::1]:8040/v1"}
+    profile = {**PROFILE, "base_url": "http://[::1]:8040/v1"}
     bar._async.call_args.args[1](profile)
     bar.root.update()
     assert local.clear_row.winfo_manager()
@@ -190,12 +190,12 @@ def _local(bar, request):
     local.submit()
     work, saved, _ = bar._async.call_args.args
     work()
-    request.assert_called_with("/api/model", mode="local", data=local._payload())
+    request.assert_called_with("/api/model", mode="live", data=local._payload())
     assert local._payload()["clear_token"] and not local._payload()["token"]
     saved({**profile, "has_token": False})
-    assert not local.clear_row.winfo_manager() and "start-live.bat" in local.message["text"]
-    assert bar.model is None
-    bar._preview.sync.assert_not_called()
+    assert not local.clear_row.winfo_manager() and "生效" in local.message["text"]
+    assert bar.model == profile["model"]
+    bar._preview.sync.assert_called_once()
     local.submit(test=True)
     after_close = bar._async.call_args.args[1]
     local.close()

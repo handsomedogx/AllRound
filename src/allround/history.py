@@ -374,11 +374,7 @@ class HistoryWindow:
             self._hint.place(x=self.sp(2), y=self.sp(1))
 
     def _notice(self, text=""):
-        help_text = (
-            (self.target or Target()).notice + "按 Esc 可停止。"
-            if self.mode == "live"
-            else "本地模式支持内置指令。"
-        )
+        help_text = (self.target or Target()).notice + "按 Esc 可停止。"
         self.note.configure(text=text or help_text, fg=self.p["rose" if text else "secondary"])
 
     def _set_heading(self):

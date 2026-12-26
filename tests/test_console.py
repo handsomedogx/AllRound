@@ -48,7 +48,8 @@ class TestDesktop:
 
 def client_for(root, desktop, *, live=False, shutdown=None, timeout=3.0, record_reasoning=True):
     config = Settings(
-        data_root=root, live=live, token="secret", timeout_s=timeout, record_reasoning=record_reasoning
+        data_root=root, live=live, token="secret", model="test" if live else "",
+        timeout_s=timeout, record_reasoning=record_reasoning,
     )
     return TestClient(
         create_app(config, engine=desktop, shutdown=shutdown),

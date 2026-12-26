@@ -29,7 +29,7 @@ def _route(text, cfg):
     if target != "windows" and not (cfg.allow_model and cfg.serial):
         raise ValueError("手机或协同任务需要启用模型并绑定手机。")
     if not cfg.allow_model and text not in LOCAL_TASKS and text not in SAFE_APPS:
-        raise ValueError("自由文字任务需要在模型模式的邮件设置中启用。")
+        raise ValueError("请先在邮件设置中允许模型执行自由文字。")
     return text, target, cfg.serial if target != "windows" else ""
 
 
@@ -89,11 +89,6 @@ class MailService:
 
     def save(self, data):
         cfg = self.config.edit(data, self.mode)
-        if cfg.enabled:
-            other = "local" if self.mode == "live" else "live"
-            other_cfg = MailConfig.load(self.directory.parent / other)
-            if other_cfg.enabled and cfg.address == other_cfg.address:
-                raise ValueError("此邮箱在另一运行模式已启用。请先关闭那边的收信，避免重复执行。")
         cfg.save(self.directory)
         if self.config.epoch != cfg.epoch:
             self.last_result = ""

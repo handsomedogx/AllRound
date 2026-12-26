@@ -34,6 +34,17 @@ def make_bar():
     return bar
 
 
+def test_unconfigured_bar_opens_setup_and_keeps_the_draft(monkeypatch):
+    bar = make_bar()
+    bar.snapshot["needs_setup"] = True
+    browser = Mock(return_value=True)
+    monkeypatch.setattr(companion.webbrowser, "open", browser)
+    bar._rich_submit_entry()
+    browser.assert_called_once_with(companion.BASE_URL + "/#model")
+    bar._async.assert_not_called()
+    bar._draft.set.assert_not_called()
+
+
 def test_bar_submits_to_selected_thread_only_clearing_after_ack(monkeypatch):
     bar = make_bar()
     assert bar._rich_submit_entry.__func__ is MiniSkydiveWindowsClient._rich_submit_entry

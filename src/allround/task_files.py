@@ -1,5 +1,6 @@
 """Bounded per-task file storage for incoming and outgoing attachments."""
 
+import io
 import os
 import re
 import shutil
@@ -10,6 +11,9 @@ from contextlib import suppress
 from functools import wraps
 from pathlib import Path, PureWindowsPath
 from typing import Protocol
+
+from PIL import Image, ImageOps
+from skydive_agent.types import ScreenFrame
 
 MIB = 1024 * 1024
 DEFAULT_ATTACHMENT_MB = 16
@@ -30,6 +34,7 @@ TYPES = {
 _UNSAFE = "任务目录或附件路径无效。"
 _OVERSIZE = "附件总大小超出本次任务限制。"
 _FORMAT = "不支持该附件格式，请检查文件名和类型。"
+_FORMATS = {"JPEG": "jpg", "PNG": "png", "GIF": "gif", "WEBP": "webp", "BMP": "bmp"}
 
 
 class AttachmentLimits(Protocol):
@@ -45,12 +50,35 @@ class AttachmentLimits(Protocol):
 
 def _marker(path: Path) -> Path:
     # Existing incoming mail jobs, including queued ones, keep their original ownership marker.
-    name = ".allround-wechat" if path.parent.name.casefold() == "wechat-files" else ".allround-mail"
+    name = {"wechat-files": ".allround-wechat", "web-files": ".allround-web"}.get(
+        path.parent.name.casefold(), ".allround-mail"
+    )
     return path / name
 
 
 class AttachmentError(ValueError):
     pass
+
+
+def image(data: bytes, seq: int = 0) -> str | ScreenFrame:
+    """Validate an uploaded image or prepare a bounded, oriented model reference."""
+    try:
+        with Image.open(io.BytesIO(data), formats=list(_FORMATS)) as source:
+            if source.width * source.height > 32_000_000:
+                raise AttachmentError("图片超过 3200 万像素，请缩小后重发。")
+            if not seq:
+                suffix = _FORMATS[source.format]
+                source.verify()
+                return suffix
+            source.thumbnail((1280, 1280))
+            preview = ImageOps.exif_transpose(source).convert("RGB")
+            buf = io.BytesIO()
+            preview.save(buf, "JPEG", quality=88)
+            return ScreenFrame(buf.getvalue(), preview.width, preview.height, seq)
+    except AttachmentError:
+        raise
+    except Exception:  # noqa: BLE001 - malformed image errors can include arbitrary metadata
+        raise AttachmentError("图片损坏或格式不支持，请重新发送。") from None
 
 
 def sanitize_errors(action):

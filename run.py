@@ -57,7 +57,7 @@ def serve(settings: Settings) -> None:
 
 
 def call(path: str, mode: str = "", only_if_idle: bool = False) -> dict:
-    conn = http.client.HTTPConnection(HOST, PORT, timeout=2)
+    conn = http.client.HTTPConnection(HOST, PORT, timeout=8 if path == "/api/shutdown" else 2)
     try:
         if mode:
             headers = {"Content-Type": "application/json", "X-AllRound": "1", "X-AllRound-Mode": mode}
@@ -68,7 +68,7 @@ def call(path: str, mode: str = "", only_if_idle: bool = False) -> dict:
         payload = json.loads(res.read())
         if not isinstance(payload, dict) or res.status != 200:
             if res.status == 409:
-                raise RuntimeError("工作站仍有任务，请稍后再切换模式。")
+                raise RuntimeError("旧版工作站仍有任务，请等待队列空闲后再启动。")
             raise RuntimeError(f"端口 {PORT} 没有返回有效的 AllRound 状态。")
         return payload
     finally:
@@ -146,15 +146,24 @@ def run_bar() -> None:
         FloatingBar(state).run()
 
 
-def start(settings: Settings, current: dict | None, show_ui: bool, web: bool = False) -> None:
+def startup_settings() -> Settings:
+    try:
+        return Settings.load(True)
+    except ModelNotConfigured:
+        pass
+    except (OSError, ValueError):
+        print("无法读取原模型配置，请在配置页检查并重新保存。", file=sys.stderr)
+    # First launch still uses the same database. Saving the model starts the queue.
+    return Settings()
+
+
+def start(settings: Settings, current: dict | None, show_ui: bool, web: bool = False) -> dict:
     if current and current["mode"] != settings.mode:
         stop(current["mode"], only_if_idle=True)
         current = None
     if current is None:
         settings.data_root.mkdir(exist_ok=True)
         cmd = [sys.executable, "-B", "-u", str(ROOT / "run.py"), "serve"]
-        if settings.live:
-            cmd.append("--live")
         with (settings.data_root / "server.log").open("ab") as log:
             child = subprocess.Popen(
                 cmd,
@@ -171,19 +180,24 @@ def start(settings: Settings, current: dict | None, show_ui: bool, web: bool = F
             current = status()
             if current or child.poll() is not None:
                 break
-    if not current or not current.get("ready") or current["mode"] != settings.mode:
+    if not current or current["mode"] != settings.mode or not (current.get("ready") or current.get("needs_setup")):
         raise RuntimeError("服务未能就绪，请查看 data/server.log。")
-    print(f"AllRound ({settings.mode})   {BASE_URL}")
+    needs_setup = current.get("needs_setup", False)
+    url = BASE_URL + "/#model" if needs_setup else BASE_URL
+    print(f"AllRound   {url}")
     if show_ui and os.name == "nt" and BarPreference.load(settings.data_root).bar_enabled:
         show_companion(settings)
-    if show_ui and (web or os.name != "nt"):
-        webbrowser.open(BASE_URL)
+    if show_ui and (needs_setup or web or os.name != "nt"):
+        webbrowser.open(url)
+    return current
 
 
 def open_settings_page(section: str, *, show_ui: bool = True) -> None:
-    # Reuse the active mode, even if a job is running. On first launch use local mode.
-    if not status():
-        start(Settings.load(False), None, show_ui=False)
+    current = status()
+    if not current or current["mode"] != "live":
+        current = start(startup_settings(), current, show_ui=False)
+    if current.get("needs_setup"):
+        section = "model"
     title = {"model": "模型配置", "settings": "工作站设置", "": "Web 控制台"}[section]
     url = BASE_URL + "/" + ("#" + section if section else "")
     print(f"{title}   {url}")
@@ -192,11 +206,11 @@ def open_settings_page(section: str, *, show_ui: bool = True) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="AllRound Windows 工作站")
+    parser = argparse.ArgumentParser(description="AllRound Windows 工作站，首次启动时请保存视觉模型配置。")
     parser.add_argument(
         "action", nargs="?", choices=["start", "serve", "stop", "status", "bar"], default="start"
     )
-    parser.add_argument("--live", action="store_true", help="使用已保存的视觉模型，允许真实桌面控制")
+    parser.add_argument("--live", action="store_true", help=argparse.SUPPRESS)  # Legacy shortcuts.
     page = parser.add_mutually_exclusive_group()
     page.add_argument("--configure", action="store_true", help="打开本机模型配置窗口")
     page.add_argument("--settings", action="store_true", help="打开工作站设置和手机管理")
@@ -223,13 +237,7 @@ def main() -> None:
         section = "model" if args.configure else "settings" if args.settings else ""
         open_settings_page(section, show_ui=not args.no_ui)
         return
-    try:
-        settings = Settings.load(args.live)
-    except ModelNotConfigured:
-        if args.action != "start" or args.no_ui:
-            raise
-        open_settings_page("model")
-        return
+    settings = startup_settings()
     if args.action == "serve":
         serve(settings)
     else:

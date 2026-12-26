@@ -5,16 +5,21 @@ import logging
 import re
 import sqlite3
 import unicodedata
+from contextlib import suppress
 from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
 from threading import RLock
 from uuid import uuid4
 
+from . import task_files
 from .secure_store import crypt
 
 _TERMINAL = ("completed", "failed", "cancelled", "interrupted")
-_COLUMNS = "id, conversation_id, target, serial, text, status, result, error, created_at, started_at, finished_at"
+_COLUMNS = (
+    "id, conversation_id, target, serial, text, status, result, error, "
+    "created_at, started_at, finished_at, web_attachments"
+)
 _EVENT_COLUMNS = (
     "id, kind, message, created_at, reasoning IS NOT NULL AS has_reasoning, detail IS NOT NULL AS has_detail"
 )
@@ -36,6 +41,15 @@ def validate_target(target: str, serial: str) -> None:
             raise ValueError("请选择有效的 ADB 手机。")
     else:
         raise ValueError("控制目标无效，请选择 Windows、手机或协同。")
+
+
+def _public_task(row: sqlite3.Row) -> dict:
+    task = dict(row)
+    if manifest := task.pop("web_attachments"):
+        task["attachments"] = [
+            {"name": item["name"], "size": item["size"]} for item in json.loads(manifest)
+        ]
+    return task
 
 
 def _public_event(row: sqlite3.Row) -> dict:
@@ -69,6 +83,7 @@ class TaskStore:
     def __init__(self, path: Path):
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
+        self.web_root = path.absolute().parent / "web-files"
         self._lock = RLock()
         self._db = sqlite3.connect(path, check_same_thread=False, autocommit=True)
         self._db.row_factory = sqlite3.Row
@@ -93,6 +108,7 @@ class TaskStore:
                 custom_title TEXT,
                 archived    INTEGER NOT NULL DEFAULT 0 CHECK (archived IN (0, 1)),
                 text        TEXT NOT NULL,
+                web_attachments TEXT,
                 status      TEXT NOT NULL CHECK (status IN (
                     'queued', 'running', 'completed', 'failed', 'cancelled', 'interrupted'
                 )),
@@ -170,6 +186,8 @@ class TaskStore:
             self._db.execute("ALTER TABLE tasks ADD COLUMN serial TEXT NOT NULL DEFAULT ''")
         if "custom_title" not in columns:
             self._db.execute("ALTER TABLE tasks ADD COLUMN custom_title TEXT")
+        if "web_attachments" not in columns:
+            self._db.execute("ALTER TABLE tasks ADD COLUMN web_attachments TEXT")
         if "archived" not in columns:
             self._db.execute(
                 "ALTER TABLE tasks ADD COLUMN archived INTEGER NOT NULL DEFAULT 0 CHECK (archived IN (0, 1))"
@@ -246,7 +264,7 @@ class TaskStore:
 
     def enqueue(
         self, text: str, conversation_id: str | None = None, *, target: str = "windows", serial: str = "",
-        _id: str | None = None,
+        _id: str | None = None, web_attachments: list[dict] | None = None,
     ) -> dict:
         validate_target(target, serial)
         if not text.strip():
@@ -259,8 +277,10 @@ class TaskStore:
             raise ValueError("无效的会话编号")
         with self._lock:
             row = self._db.execute(
-                f"""INSERT INTO tasks (id, conversation_id, target, serial, text, status, created_at)
-                    SELECT :id, COALESCE(:cid, :id), :target, :serial, :text, 'queued', :now
+                f"""INSERT INTO tasks (
+                        id, conversation_id, target, serial, text, status, created_at, web_attachments
+                    )
+                    SELECT :id, COALESCE(:cid, :id), :target, :serial, :text, 'queued', :now, :files
                     WHERE :cid IS NULL OR EXISTS (
                         SELECT 1 FROM tasks
                         WHERE conversation_id = :cid AND target = :target AND serial = :serial
@@ -269,11 +289,29 @@ class TaskStore:
                 {
                     "id": _id or uuid4().hex, "cid": conversation_id, "target": target,
                     "serial": serial, "text": text, "now": _now(),
+                    "files": json.dumps(web_attachments, ensure_ascii=False) if web_attachments else None,
                 },
             ).fetchone()
             if row is None:
                 raise ValueError("会话不存在或控制设备已变化，请新建会话。")
-            return dict(row)
+            return _public_task(row)
+
+    def web_manifest(self, task_id: str) -> list[dict]:
+        with self._lock:
+            row = self._db.execute("SELECT web_attachments FROM tasks WHERE id=?", (task_id,)).fetchone()
+            return json.loads(row[0]) if row and row[0] else []
+
+    def active_web_files(self) -> set[str]:
+        with self._lock:
+            return {row[0] for row in self._db.execute("""
+                SELECT id FROM tasks WHERE web_attachments IS NOT NULL AND finished_at IS NULL
+            """)}
+
+    def _cleanup_web_files(self, deleted: list[sqlite3.Row]) -> None:
+        for row in deleted:
+            if row["has_files"]:
+                with suppress(ValueError):
+                    task_files.cleanup(self.web_root, row["id"])
 
     def save_schedule(self, schedule_id: str, config: dict, next_run: str) -> None:
         """An empty next_run denotes a paused (or already fired one-time) schedule."""
@@ -539,7 +577,7 @@ class TaskStore:
                 SELECT {_COLUMNS} FROM tasks t JOIN wechat_jobs w ON t.id=w.task_id
                 WHERE w.epoch=? AND t.conversation_id=? AND t.status='queued' ORDER BY t.seq
             """, (epoch, conversation_id))
-            return [dict(row) for row in rows]
+            return [_public_task(row) for row in rows]
 
     def active_wechat_files(self, epoch: str) -> set[str]:
         with self._lock:
@@ -593,12 +631,12 @@ class TaskStore:
                     RETURNING {_COLUMNS}""",
                 (_now(),),
             ).fetchone()
-            return dict(row) if row is not None else None
+            return _public_task(row) if row is not None else None
 
     def get(self, task_id: str) -> dict | None:
         with self._lock:
             row = self._db.execute(f"SELECT {_COLUMNS} FROM tasks WHERE id = ?", (task_id,)).fetchone()
-            return dict(row) if row is not None else None
+            return _public_task(row) if row is not None else None
 
     def active_task(self) -> dict | None:
         tasks = self.list_recent(1, status="running")
@@ -611,7 +649,7 @@ class TaskStore:
                     WHERE finished_at IS NOT NULL AND status NOT IN ('queued', 'running')
                     ORDER BY finished_at DESC, finish_tie DESC, seq DESC LIMIT 1"""
             ).fetchone()
-            return dict(row) if row is not None else None
+            return _public_task(row) if row is not None else None
 
     def add_event(
         self, task_id: str, kind: str, message: str, *, reasoning: str | None = None, detail: str | None = None
@@ -716,10 +754,11 @@ class TaskStore:
             deleted = self._db.execute(
                 """DELETE FROM tasks WHERE conversation_id = :cid AND NOT EXISTS (
                        SELECT 1 FROM tasks WHERE conversation_id = :cid AND status IN ('running', 'queued')
-                   )""",
+                   ) RETURNING id, web_attachments IS NOT NULL AS has_files""",
                 {"cid": conversation_id},
-            )
-            return deleted.rowcount > 0
+            ).fetchall()
+        self._cleanup_web_files(deleted)
+        return bool(deleted)
 
     def batch_conversations(self, ids: list[str], action: str) -> int:
         """Apply a single action to every selected conversation, or leave all of them intact."""
@@ -748,7 +787,10 @@ class TaskStore:
                     busy = sum(row["busy"] for row in rows)
                     if busy:
                         raise ConversationsBusy(f"有 {busy} 个会话仍有执行中或排队的任务，本次未删除任何会话。")
-                    self._db.execute(f"DELETE FROM tasks WHERE conversation_id IN ({slots})", selected)
+                    deleted = self._db.execute(
+                        f"""DELETE FROM tasks WHERE conversation_id IN ({slots})
+                            RETURNING id, web_attachments IS NOT NULL AS has_files""", selected,
+                    ).fetchall()
                 else:
                     # A migrated conversation ID can differ from its first task's ID.
                     self._db.execute(
@@ -760,6 +802,8 @@ class TaskStore:
                 if self._db.in_transaction:
                     self._db.execute("ROLLBACK")
                 raise
+        if action == "delete":
+            self._cleanup_web_files(deleted)
         return len(selected)
 
     def conversations(
@@ -813,7 +857,7 @@ class TaskStore:
                     ORDER BY seq DESC LIMIT :limit""",
                 {"cid": conversation_id, "before": before, "limit": max(0, limit), "skip": skip_media_receipts},
             )
-            tasks = {row["id"]: {**row, "events": []} for row in rows}
+            tasks = {row["id"]: {**_public_task(row), "events": []} for row in rows}
             if not tasks:
                 return []
             # Load the page's events in one indexed pass, without duplicating large task results.
@@ -845,7 +889,7 @@ class TaskStore:
                         WHERE status = ? ORDER BY seq DESC LIMIT ? OFFSET ?""",
                     (status, *bounds),
                 )
-            return [dict(row) for row in rows]
+            return [_public_task(row) for row in rows]
 
     def finish(
         self,

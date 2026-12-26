@@ -20,7 +20,7 @@ _CONFIRMED = dict(
 
 
 def _console(tmp_path, live=True):
-    settings = Settings(data_root=tmp_path, live=live)
+    settings = Settings(data_root=tmp_path, live=live, model="test" if live else "")
     return TestClient(create_app(settings), base_url=BASE_URL, headers={
         "X-AllRound": "1", "X-AllRound-Mode": settings.mode,
     })

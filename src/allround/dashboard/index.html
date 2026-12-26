@@ -30,8 +30,10 @@
     <symbol id="wechat-icon" viewBox="0 0 24 24"><path d="M15.5 8.5C15 5.4 12.3 3 8.5 3 4.6 3 1.7 5.6 1.7 9c0 1.9 1 3.6 2.7 4.7L4 16.5l3.4-1.9M11.7 6.8h.1M6 6.8h.1"/><path d="M22.4 14c0-3-2.9-5.5-6.6-5.5s-6.7 2.5-6.7 5.5 3 5.5 6.7 5.5q.8 0 1.5-.2l3.2 1.7-.4-2.8a5 5 0 0 0 2.3-4.2ZM13.4 13h.1m4.6 0h.1"/></symbol>
     <symbol id="monitor" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="13" rx="2"/><path d="M12 17v4m-4 0h8"/></symbol>
     <symbol id="down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+    <symbol id="info-icon" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-9v.5"/></symbol>
     <symbol id="close" viewBox="0 0 24 24"><path d="M6 6l12 12M6 18 18 6"/></symbol>
     <symbol id="bolt" viewBox="0 0 24 24"><path d="M14 2 4 14h7l-1 8 10-12h-7Z"/></symbol>
+    <symbol id="clip-icon" viewBox="0 0 24 24"><path d="m20 11-8.5 8.5a6 6 0 0 1-8.5-8.5l8-8a4 4 0 1 1 5.7 5.7l-8 8a2 2 0 0 1-2.9-2.8l7.6-7.6"/></symbol>
     <symbol id="send" viewBox="0 0 24 24"><path d="M12 20V4m-7 7 7-7 7 7"/></symbol>
   </svg>
   <button id="shade" aria-label="关闭侧栏" hidden></button>
@@ -74,6 +76,7 @@
         <strong>Windows 工作站</strong>
         <div class="info"><span id="connection" role="status">正在连接</span><span id="resolution"></span></div>
         <div class="info" id="queue-status"></div>
+        <button type="button" id="tunnel-indicator" hidden>远程访问中 · 管理</button>
       </div>
     </footer>
   </aside>
@@ -88,10 +91,14 @@
           <button id="conversation-open" aria-haspopup="menu" aria-expanded="false" aria-controls="conversation-menu" hidden>管理会话<svg class="icon" aria-hidden="true"><use href="#down"/></svg></button>
         </div>
       </div>
-      <span id="mode" hidden></span>
+      <span id="device-label" hidden></span>
       <span id="model-name" hidden></span>
+      <button id="remote-logout" type="button" hidden>退出登录</button>
       <button class="settings-button mobile" id="schedules-mobile" aria-label="定时任务" title="定时任务" aria-haspopup="dialog" disabled>
         <svg class="icon"><use href="#clock-icon"/></svg>
+      </button>
+      <button class="settings-button" id="bar-enabled" role="switch" aria-checked="false" aria-label="显示桌面悬浮条" title="显示桌面悬浮条" disabled>
+        <span><span>显示桌面</span>悬浮条</span><i aria-hidden="true"></i>
       </button>
       <button class="settings-button" id="wechat-open" aria-label="微信任务" title="微信任务" aria-haspopup="dialog" disabled>
         <svg class="icon"><use href="#wechat-icon"/></svg><span>微信任务</span>
@@ -105,13 +112,13 @@
       <button class="settings-button" id="settings-open" aria-label="工作站设置" title="工作站设置" aria-haspopup="dialog" disabled>
         <svg class="icon"><use href="#monitor"/></svg><span>工作站设置</span>
       </button>
-    <button id="mirror-toggle" hidden>手机投屏</button>
     </header>
     <div id="warning" class="notice" role="alert" hidden></div>
     <div id="active" hidden>
       <a id="active-link"></a><button class="stop" id="stop-active">停止任务</button>
     </div>
 
+    <button id="mirror-toggle" hidden>手机投屏</button>
     <div id="work-area">
     <div id="chat-area">
     <div id="view" tabindex="0" aria-label="对话与执行记录">
@@ -143,8 +150,17 @@
             <button type="button" id="new-manage" aria-haspopup="dialog">管理手机</button>
           </div>
         </div>
+        <div id="pending-files" aria-live="polite" hidden>
+          <div id="file-summary"></div>
+          <div id="file-list" class="file-list"></div>
+        </div>
         <textarea id="prompt" aria-label="输入任务" rows="2" maxlength="2000" required aria-describedby="hint" placeholder="正在连接工作站…" spellcheck="false"></textarea>
         <div class="bottom">
+          <input type="file" id="file-picker" multiple hidden
+                 accept=".png,.jpg,.jpeg,.webp,.gif,.bmp,.pdf,.txt,.md,.csv,.json,.zip,.docx,.xlsx,.pptx">
+          <button type="button" id="attach" aria-label="添加附件" title="选择或拖入文件，也可粘贴图片。最多 5 个，合计 16 MiB。" hidden>
+            <svg class="icon" aria-hidden="true"><use href="#clip-icon"/></svg><span>附件</span>
+          </button>
           <div id="shortcut-wrap">
             <button type="button" id="quick" aria-expanded="false" aria-controls="shortcuts">
               <svg class="icon"><use href="#bolt"/></svg>快捷指令<svg class="icon"><use href="#down"/></svg>
@@ -152,7 +168,7 @@
             <div id="shortcuts" hidden>
               <button type="button">检查运行环境</button>
               <button type="button">查看屏幕尺寸</button>
-              <button type="button" id="probe">测试任务链路</button>
+              <button type="button">测试视觉模型</button>
               <button type="button">打开计算器</button>
               <button type="button">打开记事本</button>
             </div>
@@ -236,11 +252,7 @@
             <label><input type="checkbox" value="5">周五</label><label><input type="checkbox" value="6">周六</label>
             <label><input type="checkbox" value="7">周日</label>
           </div>
-          <label id="schedule-local" hidden>内置指令
-            <select id="schedule-command"></select>
-            <small>本地模式仅能定时执行内置指令。</small>
-          </label>
-          <div id="schedule-live" hidden>
+          <div id="schedule-task">
             <div class="schedule-timing">
               <label>执行设备
                 <select id="schedule-target"><option value="windows">Windows</option><option value="android">手机</option><option value="cooperative">跨设备协同</option></select>
@@ -289,59 +301,151 @@
       <h2 id="settings-title">工作站设置</h2>
       <button type="button" class="square" id="settings-dismiss" aria-label="关闭工作站设置"><svg class="icon"><use href="#close"/></svg></button>
     </div>
-    <fieldset id="bar-fields">
-      <div id="system-status"></div>
-      <label class="bar-check"><input type="checkbox" id="bar-enabled" disabled>显示桌面悬浮条</label>
-      <small>更改立即生效。关闭后服务和收信继续运行，下次启动也不显示悬浮条。可回到本页重新开启。</small>
-      <label class="bar-check"><input type="checkbox" id="preview-enabled" aria-describedby="preview-hint preview-state" disabled>悬浮条上方预览模型思考</label>
-      <small id="preview-hint">模型返回思考文本时，悬浮条上方显示最新两行。点击「展开」可滚动查看，点「×」仅隐藏当前任务的预览。输入框获得焦点、有草稿、打开会话菜单或任务结束时，预览自动隐藏。关闭预览不影响会话记录。</small>
-      <small id="preview-state"></small>
-      <div id="bar-feedback" role="status"></div>
-    </fieldset>
-    <fieldset id="phone-fields">
-      <div class="phone-heading">
-        <h3>Android 手机</h3>
-        <button type="button" id="phones-refresh">刷新设备</button>
+    <div class="station-body">
+      <div class="setting-row">
+        <span id="system-status"></span>
+        <span role="tooltip" id="system-info" data-label="版本与运行时间" hidden></span>
       </div>
-      <small id="phones-usage">网页新会话切换到手机或协同时优先选用默认手机。微信和邮件需要单独选择设备并保存。</small>
-      <details id="usb-help">
-        <summary>首次连接手机 · USB</summary>
-        <ol>
-          <li>从 Android 官网下载 <a href="https://developer.android.com/tools/releases/platform-tools" target="_blank" rel="noopener noreferrer">SDK Platform-Tools（Windows）</a>，解压后把 <code>platform-tools</code> 文件夹放在项目目录，或将它加入 PATH 后重启工作站。</li>
-          <li>在手机「关于手机」中连续点按版本号，开启开发者选项，再打开「USB 调试」。</li>
-          <li>用 USB 数据线连接电脑，解锁手机，在手机上确认允许这台电脑调试。只授权自己信任的电脑。</li>
-          <li>点击「刷新设备」，手机在线后可添加备注、记住手机或设为默认。运行 <code>start-live.bat</code> 后可在网页新会话中选择手机或协同。</li>
-        </ol>
+      <div class="setting-row">
+        <label class="bar-check"><input type="checkbox" id="preview-enabled" aria-describedby="preview-hint preview-state" disabled>悬浮条上方预览模型思考</label>
+        <span role="tooltip" id="preview-hint" data-label="思考预览" hidden>显示最新两行思考，输入时自动隐藏。关闭预览不影响会话记录。</span>
+      </div>
+      <small id="preview-state" hidden></small>
+      <div id="bar-feedback" role="status" hidden></div>
+      <details class="settings-section" id="tunnel-settings">
+        <summary>远程访问 · Cloudflare<span id="tunnel-state"></span></summary>
+        <div class="option-list">
+          <p id="tunnel-note">持有网址和访问码的人能查看全部会话、发送附件和控制已连接的设备。请妥善保管访问码。</p>
+          <div id="tunnel-install" hidden>
+            <div class="phone-heading">
+              <span id="install-label">远程访问需要 cloudflared</span>
+              <button type="button" id="tunnel-install-button" class="primary" disabled>用 WinGet 安装</button>
+            </div>
+            <p>仅为当前 Windows 用户安装。也可从 <a href="https://developers.cloudflare.com/tunnel/downloads/" target="_blank" rel="noreferrer">Cloudflare 官网</a> 下载并放到 <code>data/tools/cloudflared.exe</code>。</p>
+          </div>
+          <form id="tunnel-form" autocomplete="off" hidden>
+            <fieldset id="tunnel-fields">
+              <div id="tunnel-kind" role="group" aria-label="网址类型">
+                <button type="button" id="tunnel-quick" aria-pressed="true">临时网址</button>
+                <button type="button" id="tunnel-named" aria-pressed="false">固定域名</button>
+              </div>
+              <div id="tunnel-fixed" hidden>
+                <div class="route-instructions">
+                  <p>在 <a href="https://dash.cloudflare.com/" target="_blank" rel="noreferrer">Cloudflare 控制台</a> 的 Networking → Tunnels 新建专用隧道，添加 Published application 路由，将域名指向下面的 HTTP 服务。</p>
+                  <div class="setting-row">
+                    <code id="tunnel-origin"></code>
+                    <button type="button" id="copy-origin">复制地址</button>
+                  </div>
+                  <strong>不要转发本机管理端口 18790。</strong>
+                </div>
+                <label>公开域名
+                  <input id="tunnel-hostname" placeholder="pc.example.com" maxlength="512" autocapitalize="none" inputmode="url" spellcheck="false">
+                </label>
+                <label>隧道令牌 · Tunnel Token
+                  <input id="tunnel-token" type="password" placeholder="粘贴 eyJ… 开头的令牌" maxlength="8192" autocomplete="off" spellcheck="false">
+                </label>
+                <small>只用本人账户创建的专用隧道。令牌和固定访问码由当前 Windows 用户加密保存。</small>
+                <label class="bar-check"><input id="tunnel-auto" type="checkbox">工作站启动时恢复上次开启的固定隧道</label>
+              </div>
+              <div class="tunnel-actions" id="tunnel-edit-actions" hidden>
+                <button type="button" id="clear-tunnel" class="destructive" hidden>清除固定配置</button>
+                <button type="button" id="cancel-tunnel-edit">取消</button>
+                <button type="submit" id="save-tunnel">保存设置</button>
+              </div>
+            </fieldset>
+          </form>
+          <div id="tunnel-credentials" hidden>
+            <img id="tunnel-qr" alt="用手机扫描打开远程登录页">
+            <div class="tunnel-fields">
+              <label for="tunnel-url">扫码或复制访问网址</label>
+              <div class="setting-row">
+                <input id="tunnel-url" readonly>
+                <button type="button" id="copy-url">复制网址</button>
+              </div>
+              <label for="tunnel-code">访问码</label>
+              <div class="setting-row">
+                <input id="tunnel-code" readonly placeholder="•••• – •••• – •••• – ••••" autocomplete="off">
+                <button type="button" id="reveal-code">查看</button>
+                <button type="button" id="copy-code" hidden>复制</button>
+              </div>
+            </div>
+          </div>
+          <div id="tunnel-feedback" role="status" hidden></div>
+          <div class="tunnel-actions">
+            <span id="tunnel-policy">服务重启后自动关闭</span>
+            <button type="button" id="rotate-code" hidden>更换访问码</button>
+            <button type="button" id="tunnel-stop" class="destructive" hidden>关闭远程访问</button>
+            <button type="button" id="tunnel-start" class="primary" disabled>开启远程访问</button>
+          </div>
+        </div>
       </details>
-      <div id="phones-feedback" role="status"></div>
-      <div id="phone-list"></div>
-      <details id="wireless-help">
-        <summary>无线调试 · Android 11 及以上</summary>
-        <p>只连接本人局域网中的手机。电脑和手机连入同一可信 Wi-Fi，在手机开发者选项中打开「无线调试」。</p>
-        <form id="pair-form" autocomplete="off">
-          <label>配对地址<input id="pair-address" required placeholder="192.168.1.10:37123" spellcheck="false" autocapitalize="none"></label>
-          <label>配对码<input id="pair-code" type="password" inputmode="numeric" required pattern="[0-9]{6}" maxlength="6" placeholder="六位数字" autocomplete="off"></label>
-          <button type="submit">配对</button>
-        </form>
-        <small>在手机上选择「使用配对码配对设备」，填写弹窗中的 IP、配对端口和配对码。已配对可跳过。</small>
-        <form id="connect-form" autocomplete="off">
-          <label>连接地址<input id="connect-address" required placeholder="192.168.1.10:40531" spellcheck="false" autocapitalize="none"></label>
-          <button type="submit">连接</button>
-        </form>
-        <small>返回手机「无线调试」主页面，填写这里的 IP 和连接端口。连接端口通常与配对端口不同。</small>
-        <div id="wireless-feedback" role="status" hidden></div>
+      <details class="settings-section" id="phone-settings">
+        <summary>Android 手机</summary>
+        <fieldset id="phone-fields">
+          <div class="phone-heading">
+            <div class="setting-row">
+              <h3>设备列表</h3>
+              <span role="tooltip" id="phones-usage" data-label="默认手机" hidden>网页新会话优先选用默认手机。微信和邮件需单独选择并保存。</span>
+            </div>
+            <div class="setting-row">
+              <button type="button" id="phones-refresh">刷新设备</button>
+              <button type="button" id="qr-start" class="primary">扫码配对</button>
+              <button type="button" id="qr-cancel" hidden>取消扫码</button>
+            </div>
+          </div>
+          <div id="qr-panel" hidden>
+            <img id="pair-qr" alt="Android 无线调试配对二维码" hidden>
+            <div class="setting-row">
+              <span id="qr-feedback" role="status"></span>
+              <span role="tooltip" id="wireless-hint" data-label="扫码配对" hidden>Android 11 及以上手机和电脑连接同一可信 Wi-Fi。在手机「开发者选项 → 无线调试」中选择「使用二维码配对设备」。</span>
+            </div>
+          </div>
+          <div id="phones-feedback" role="status"></div>
+          <div id="phone-list"></div>
+          <details id="wireless-help">
+            <summary>无线调试 · 配对码与手动连接</summary>
+            <form id="pair-form" autocomplete="off">
+              <div>
+                <div class="setting-row">
+                  <label for="pair-address">配对地址</label>
+                  <span role="tooltip" id="pair-hint" data-label="配对地址" hidden>使用手机「使用配对码配对设备」弹窗中的 IP、端口和配对码。已配对可跳过。</span>
+                </div>
+                <input id="pair-address" required placeholder="192.168.1.10:37123" spellcheck="false" autocapitalize="none">
+              </div>
+              <label>配对码<input id="pair-code" type="password" inputmode="numeric" required pattern="[0-9]{6}" maxlength="6" placeholder="六位数字" autocomplete="off"></label>
+              <button type="submit">配对</button>
+            </form>
+            <form id="connect-form" autocomplete="off">
+              <div>
+                <div class="setting-row">
+                  <label for="connect-address">连接地址</label>
+                  <span role="tooltip" id="connect-hint" data-label="连接地址" hidden>使用手机「无线调试」主页的 IP 和连接端口。连接端口通常与配对端口不同。</span>
+                </div>
+                <input id="connect-address" required placeholder="192.168.1.10:40531" spellcheck="false" autocapitalize="none">
+              </div>
+              <button type="submit">连接</button>
+            </form>
+            <div id="wireless-feedback" role="status" hidden></div>
+          </details>
+          <details id="usb-help">
+            <summary>USB 连接</summary>
+            <div class="setting-row">
+              <a href="https://developer.android.com/tools/releases/platform-tools" target="_blank" rel="noopener noreferrer">下载 SDK Platform-Tools（Windows）</a>
+              <span role="tooltip" id="usb-hint" data-label="USB 连接" hidden>将 platform-tools 放在项目目录。手机开启 USB 调试后，用数据线连接并确认授权，再刷新设备。</span>
+            </div>
+          </details>
+        </fieldset>
       </details>
-    </fieldset>
+    </div>
   </dialog>
 
   <dialog id="wechat-dialog" aria-labelledby="wechat-title">
     <div class="dialog-top">
       <h2 id="wechat-title">微信任务</h2>
-      <span id="wechat-mode">ClawBot</span>
+      <span class="dialog-caption">ClawBot</span>
       <button type="button" class="square" id="wechat-dismiss" aria-label="关闭微信设置"><svg class="icon"><use href="#close"/></svg></button>
     </div>
-    <div id="wechat-local" hidden>微信任务需要模型模式。请先在「模型配置」中保存设置，运行 <code>start-live.bat</code> 后再扫码绑定。</div>
-    <div id="wechat-live" hidden>
+    <div>
       <fieldset id="wechat-fields" disabled>
         <div class="wechat-account">
           <div>
@@ -362,39 +466,40 @@
           </form>
         </div>
         <div id="wechat-settings" hidden>
-          <label class="wechat-check"><input type="checkbox" id="wechat-enabled">启用微信任务，收到私聊后自动执行</label>
-          <div class="notice">启用后，模型会接收所选设备的画面和指令，并可操作 Windows 桌面、授权手机及已登录的应用。</div>
-          <label class="wechat-check"><input type="checkbox" id="wechat-progress" aria-describedby="wechat-progress-hint" checked>微信实时状态</label>
-          <small id="wechat-progress-hint">向微信发送“正在输入”和工具开始、结束状态。状态中不包含操作参数、截图或模型思考内容。显示效果取决于微信版本。</small>
-          <label class="wechat-check">
-            <input type="checkbox" id="wechat-attachments" aria-describedby="wechat-file-hint" aria-controls="wechat-file-limits">收发图片和附件
-          </label>
-          <small id="wechat-file-hint">仅限 Windows 模型任务。开启后，微信会收到文字回复和任务生成的图片或文件。手机和协同任务不支持附件。</small>
-          <div id="wechat-file-limits" hidden>
-            <div class="mail-pair">
-              <label>每次附件总大小 <small>1–100 MiB</small>
-                <input id="wechat-attachment-mb" type="number" min="1" max="100" step="1" value="16" inputmode="numeric" required>
-              </label>
-              <label>每次附件数量 <small>1–50 个</small>
-                <input id="wechat-attachment-count" type="number" min="1" max="50" step="1" value="5" inputmode="numeric" required>
-              </label>
+          <div class="setting-row">
+            <label class="wechat-check"><input type="checkbox" id="wechat-enabled" aria-describedby="wechat-hint">自动执行微信私聊任务</label>
+            <span role="tooltip" id="wechat-hint" data-label="微信任务权限" hidden>仅接收绑定账号与 ClawBot 的私聊。模型会接收画面和指令，可操作电脑及授权手机。发送 /new 新建会话。</span>
+          </div>
+          <details id="wechat-options" class="settings-section">
+            <summary>消息与设备</summary>
+            <div class="option-list">
+              <div class="setting-row">
+                <label class="wechat-check"><input type="checkbox" id="wechat-progress" aria-describedby="wechat-progress-hint" checked>微信实时状态</label>
+                <span role="tooltip" id="wechat-progress-hint" data-label="微信实时状态" hidden>发送「正在输入」和工具执行状态，不包含参数、截图或思考内容。</span>
+              </div>
+              <div class="setting-row">
+                <label class="wechat-check"><input type="checkbox" id="wechat-attachments" aria-describedby="wechat-file-hint" aria-controls="wechat-file-limits">收发图片和附件</label>
+                <span role="tooltip" id="wechat-file-hint" data-label="微信附件" hidden>仅限 Windows 模型任务。收到的附件会保存，任务输出文件会发回微信。收发分别计限。</span>
+              </div>
+              <div id="wechat-file-limits" class="mail-pair" hidden>
+                <label>总大小（MiB）<input id="wechat-attachment-mb" type="number" min="1" max="100" step="1" value="16" inputmode="numeric" required></label>
+                <label>最多文件数<input id="wechat-attachment-count" type="number" min="1" max="50" step="1" value="5" inputmode="numeric" required></label>
+              </div>
+              <div>
+                <div class="setting-row">
+                  <label for="wechat-serial">授权手机（可选）</label>
+                  <span role="tooltip" id="wechat-phone-hint" data-label="微信手机任务" hidden>默认操作电脑。保存手机后可发送「手机：任务」或「协同：任务」。</span>
+                </div>
+                <div class="device-input">
+                  <input id="wechat-serial" list="wechat-devices" placeholder="输入或选择 ADB 序列号" autocomplete="off" autocapitalize="none" spellcheck="false">
+                  <datalist id="wechat-devices"></datalist>
+                  <button type="button" id="wechat-refresh">刷新设备</button>
+                </div>
+                <small id="wechat-device-info" role="status"></small>
+                <button type="button" id="wechat-default" class="use-default" hidden>填入默认手机</button>
+              </div>
             </div>
-            <small>接收和发送分别计算上限，同时受微信实际限制。</small>
-            <div class="wechat-example">收到图片和文件后立即保存。后续指令可直接引用同一会话的附件。在微信中发送 <code>/new</code> 可新建会话。</div>
-          </div>
-          <div class="wechat-phone">
-            <label>授权手机 <small>可选</small>
-              <input id="wechat-serial" list="wechat-devices" placeholder="输入或选择 ADB 序列号" autocomplete="off" autocapitalize="none" spellcheck="false">
-              <datalist id="wechat-devices"></datalist>
-            </label>
-            <button type="button" id="wechat-refresh">刷新设备</button>
-          </div>
-          <small id="wechat-device-info" role="status"></small>
-          <button type="button" id="wechat-default" class="use-default" hidden>填入默认手机</button>
-        </div>
-        <div class="wechat-intro">
-          仅处理本人扫码绑定的微信与 ClawBot 的私聊，完成后自动回复文字。群聊消息会被忽略。
-          <small>直接发送任务默认操作 Windows。指定手机序列号后，可发送「手机：任务」或「协同：任务」。</small>
+          </details>
         </div>
       </fieldset>
       <div class="wechat-controls">
@@ -409,17 +514,75 @@
   <dialog id="mail-dialog" aria-labelledby="mail-title">
     <div class="dialog-top">
       <h2 id="mail-title">邮件任务</h2>
-      <span id="mail-mode"></span>
       <button type="button" class="square" id="mail-dismiss" aria-label="关闭邮件设置"><svg class="icon"><use href="#close"/></svg></button>
     </div>
     <form id="mail-form" autocomplete="off" novalidate>
       <fieldset id="mail-fields" disabled>
         <label class="mail-check mail-enable"><input type="checkbox" id="mail-enabled">自动收取并执行白名单邮件</label>
         <div class="mail-pair">
-          <label>收件邮箱<input type="email" id="mail-address" placeholder="name@qq.com" spellcheck="false" autocapitalize="none"></label>
-          <label>邮箱授权码<input type="password" id="mail-password" autocomplete="new-password" placeholder="邮箱提供的客户端授权码"></label>
+          <div>
+            <label for="mail-address">收件邮箱</label>
+            <input type="email" id="mail-address" placeholder="name@qq.com" spellcheck="false" autocapitalize="none">
+          </div>
+          <div>
+            <div class="setting-row">
+              <label for="mail-password">邮箱授权码</label>
+              <span role="tooltip" id="mail-password-hint" data-label="邮箱授权码" hidden>收发共用邮箱客户端授权码。更换账号、服务器或端口后需重新填写。</span>
+            </div>
+            <input type="password" id="mail-password" autocomplete="new-password" placeholder="邮箱提供的客户端授权码">
+          </div>
         </div>
-        <details id="mail-servers">
+        <div>
+          <div class="setting-row">
+            <label for="mail-senders">发件人白名单</label>
+            <span role="tooltip" id="mail-senders-hint" data-label="发件人白名单" hidden>每行一个完整邮箱地址，留空拒收所有任务。发件地址可能被冒用，建议设置任务口令。</span>
+          </div>
+          <textarea id="mail-senders" rows="2" placeholder="friend@example.com" autocapitalize="none" spellcheck="false"></textarea>
+        </div>
+        <details id="mail-options" class="settings-section">
+          <summary>任务口令、权限与回复</summary>
+          <div class="option-list">
+            <div>
+              <div class="setting-row">
+                <label for="mail-code">任务口令（可选）</label>
+                <span role="tooltip" id="mail-code-hint" data-label="任务口令与邮件主题" hidden>
+                  主题示例「<span id="mail-subject"></span>」。<span id="mail-body-hint"></span>
+                </span>
+              </div>
+              <input type="password" id="mail-code" autocomplete="new-password">
+            </div>
+            <div class="setting-row">
+              <label class="mail-check"><input type="checkbox" id="mail-model" aria-describedby="mail-model-hint">允许模型执行自由文字</label>
+              <span role="tooltip" id="mail-model-hint" data-label="模型权限" hidden>白名单发件人可通过模型查看并操作当前 Windows 桌面及所选手机。</span>
+            </div>
+            <div id="mail-phone" hidden>
+              <div class="setting-row">
+                <label for="mail-serial">授权手机（可选）</label>
+                <span role="tooltip" id="mail-phone-hint" data-label="邮件手机任务" hidden>默认操作电脑。操作手机时主题以 <span id="mail-phone-prefix"></span> 开头，跨设备时将 [手机] 改为 [协同]。</span>
+              </div>
+              <div class="device-input">
+                <input id="mail-serial" list="mail-devices" placeholder="输入或选择 ADB 序列号" spellcheck="false" autocapitalize="none">
+                <datalist id="mail-devices"></datalist>
+                <button type="button" id="mail-refresh">刷新设备</button>
+              </div>
+              <small id="mail-device-info" role="status"></small>
+              <button type="button" id="mail-default" class="use-default" hidden>填入默认手机</button>
+            </div>
+            <div class="setting-row">
+              <label class="mail-check"><input type="checkbox" id="mail-reply" aria-describedby="mail-reply-hint">邮件回复执行结果</label>
+              <span role="tooltip" id="mail-reply-hint" data-label="邮件回复" hidden>仅向原发件地址回复状态和最终文本，结果可能含有隐私信息。</span>
+            </div>
+            <div class="setting-row">
+              <label class="mail-check"><input type="checkbox" id="mail-attachments" aria-describedby="mail-file-hint" aria-controls="mail-file-limits">收发图片和附件</label>
+              <span role="tooltip" id="mail-file-hint" data-label="邮件附件" hidden>仅限 Windows 模型任务。回信附带的输出文件可能含敏感信息。收发分别计限。<span id="mail-encoded-size"></span></span>
+            </div>
+            <div id="mail-file-limits" class="mail-pair" hidden>
+              <label>总大小（MiB）<input id="mail-attachment-mb" type="number" min="1" max="100" step="1" value="16" inputmode="numeric" required></label>
+              <label>最多文件数<input id="mail-attachment-count" type="number" min="1" max="50" step="1" value="5" inputmode="numeric" required></label>
+            </div>
+          </div>
+        </details>
+        <details id="mail-servers" class="settings-section">
           <summary>服务器设置 · SSL</summary>
           <div class="mail-pair">
             <label>IMAP 收件服务器<input id="mail-host" placeholder="留空自动识别常见邮箱" spellcheck="false" autocapitalize="none"></label>
@@ -429,49 +592,7 @@
             <label>SMTP 发件服务器<input id="mail-smtp-host" placeholder="留空自动识别常见邮箱" spellcheck="false" autocapitalize="none"></label>
             <label>端口<input id="mail-smtp-port" type="number" min="1" max="65535" value="465" inputmode="numeric"></label>
           </div>
-          <small>收发共用邮箱授权码。更换账号、服务器或端口时请重新填写授权码。</small>
         </details>
-        <label>发件人白名单 <small>每行一个完整地址，留空拒收所有任务</small>
-          <textarea id="mail-senders" rows="2" placeholder="friend@example.com" autocapitalize="none" spellcheck="false"></textarea>
-        </label>
-        <div class="mail-options">
-          <label class="mail-check"><input type="checkbox" id="mail-model" aria-describedby="mail-model-hint">允许模型执行自由文字</label>
-          <small id="mail-model-hint"></small>
-          <div id="mail-phone" hidden>
-            <div>
-              <label>授权手机 <small>可选</small>
-                <input id="mail-serial" list="mail-devices" placeholder="输入或选择 ADB 序列号" spellcheck="false" autocapitalize="none">
-                <datalist id="mail-devices"></datalist>
-              </label>
-              <button type="button" id="mail-refresh">刷新设备</button>
-            </div>
-            <small id="mail-device-info" role="status"></small>
-            <button type="button" id="mail-default" class="use-default" hidden>填入默认手机</button>
-            <small>默认操作电脑。手机任务以 <code id="mail-phone-prefix"></code> 开头，跨设备用 <code>[协同]</code> 替换 <code>[手机]</code>。</small>
-          </div>
-          <label class="mail-check"><input type="checkbox" id="mail-reply" aria-describedby="mail-reply-hint">邮件回复执行结果</label>
-          <small id="mail-reply-hint">仅向原发件地址回复状态和最终文本，结果可能含有隐私信息。</small>
-          <label class="mail-check"><input type="checkbox" id="mail-attachments" aria-describedby="mail-file-hint">接收图片和附件，回信附带任务输出文件</label>
-          <small id="mail-file-hint">仅限 Windows 模型任务的专用目录。回信可能含敏感信息。</small>
-          <div id="mail-file-limits" hidden>
-            <div class="mail-pair">
-              <label>每封附件总大小 <small>1–100 MiB</small>
-                <input id="mail-attachment-mb" type="number" min="1" max="100" step="1" value="16" inputmode="numeric" required>
-              </label>
-              <label>每封附件数量 <small>1–50 个</small>
-                <input id="mail-attachment-count" type="number" min="1" max="50" step="1" value="5" inputmode="numeric" required>
-              </label>
-            </div>
-            <small>收件与回信分别按上述上限计算。<span id="mail-encoded-size"></span>邮箱服务商可能限制整封邮件大小。</small>
-          </div>
-        </div>
-        <label>任务口令 <small id="mail-code-hint"></small>
-          <input type="password" id="mail-code" autocomplete="new-password" placeholder="8–64 位英文字母、数字、下划线或连字符">
-        </label>
-        <div class="mail-example">
-          邮件主题示例 <code id="mail-subject"></code>
-          <small id="mail-body-hint"></small>
-        </div>
       </fieldset>
       <div class="mail-controls">
         <div class="mail-status" role="status"><span id="mail-status">正在读取设置…</span><span id="mail-result"></span></div>
@@ -486,39 +607,53 @@
   <dialog id="model-dialog" aria-labelledby="model-title">
     <div class="dialog-top">
       <h2 id="model-title">模型配置</h2>
-      <span id="model-mode"></span>
+      <span class="dialog-caption" id="model-state"></span>
       <button type="button" class="square" id="model-dismiss" aria-label="关闭模型配置"><svg class="icon"><use href="#close"/></svg></button>
     </div>
     <form id="model-form" autocomplete="off">
       <fieldset id="model-fields" disabled>
-        <div id="model-info"></div>
-        <label>接口基础地址
-          <input id="model-url" type="url" placeholder="https://api.example.com/v1" autocomplete="off" autocapitalize="none" spellcheck="false" required>
-          <small>请使用兼容 OpenAI 的视觉模型接口。地址中不要包含密钥或 /chat/completions。</small>
-        </label>
+        <div class="profile-row">
+          <select id="model-profile" aria-label="选择模型配置"></select>
+          <button type="button" id="profile-add">新增</button>
+          <button type="button" id="profile-delete" hidden>删除</button>
+        </div>
+        <div>
+          <div class="setting-row">
+            <label for="model-url">接口基础地址</label>
+            <span role="tooltip" id="model-url-hint" data-label="模型接口与权限" hidden>使用兼容 OpenAI 的视觉模型地址，省略密钥和 /chat/completions。模型会接收设备画面和指令，可操作设备。按 Esc 中断任务。</span>
+          </div>
+          <input id="model-url" type="url" placeholder="https://api.example.com/v1" autocomplete="off" autocapitalize="none" spellcheck="false" required aria-describedby="model-url-hint">
+        </div>
         <label>模型名称
           <input id="model-id" placeholder="填写服务商提供的模型 ID" autocomplete="off" autocapitalize="none" spellcheck="false" required>
         </label>
         <div>
-          <label>API 密钥
-            <input id="model-token" type="password" autocomplete="new-password" aria-describedby="model-token-hint">
-          </label>
-          <small id="model-token-hint"></small>
-          <label class="model-check" id="model-clear-row" hidden>
-            <input type="checkbox" id="model-clear">保存时清除已存的本机模型密钥
-          </label>
+          <div class="setting-row">
+            <label for="model-token">API 密钥</label>
+            <span role="tooltip" id="model-token-hint" data-label="API 密钥" hidden></span>
+          </div>
+          <input id="model-token" type="password" autocomplete="new-password" aria-describedby="model-token-hint">
         </div>
-        <div>
-          <label class="model-check"><input type="checkbox" id="model-reasoning">保存模型返回的思考文本</label>
-          <small>模型返回思考文本时，可在会话记录中按需展开，也可在「工作站设置」中开启「悬浮条上方预览模型思考」。关闭保存后，新任务不再预览或保存思考文本，已有记录保留。</small>
-        </div>
-        <div class="notice">模型任务会将所选设备的画面和指令发送给服务商，并可实际操作设备。按 Esc 可中断任务。</div>
+        <details id="model-options" class="settings-section">
+          <summary>高级设置</summary>
+          <div class="option-list">
+            <div class="setting-row">
+              <label class="model-check"><input type="checkbox" id="model-reasoning" aria-describedby="reasoning-hint">保存模型返回的思考文本</label>
+              <span role="tooltip" id="reasoning-hint" data-label="思考记录" hidden>可在会话中展开或在悬浮条上预览。关闭后，新任务不再保存或预览，已有记录保留。</span>
+            </div>
+            <label class="model-check" id="model-clear-row" hidden>
+              <input type="checkbox" id="model-clear">保存时清除已存的本机模型密钥
+            </label>
+          </div>
+        </details>
       </fieldset>
       <div class="model-controls">
-        <div class="model-test-hint">测试使用当前填写的配置，只发送合成测试图，不截屏、不保存配置，可能产生调用费用。</div>
         <div id="model-feedback" role="status" aria-live="polite"></div>
         <div class="model-actions">
-          <button type="button" id="model-test" disabled>测试模型</button>
+          <div class="setting-row">
+            <button type="button" id="model-test" disabled aria-describedby="model-test-hint">测试模型</button>
+            <span role="tooltip" id="model-test-hint" data-label="测试模型" hidden>使用当前配置发送合成测试图，可能产生费用。不会截屏或保存配置。</span>
+          </div>
           <button type="submit" class="primary" id="model-save" disabled>保存配置</button>
         </div>
       </div>

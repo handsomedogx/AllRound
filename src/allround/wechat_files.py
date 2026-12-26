@@ -1,39 +1,16 @@
 """Prepare private WeChat turn directories and bounded visual references."""
 
 import asyncio
-import io
 import json
 from contextlib import suppress
 from pathlib import Path
 
-from PIL import Image, ImageOps
 from skydive_agent.types import ScreenFrame
 
 from . import task_files
 from .task_files import AttachmentError
 
-_FORMATS = {"JPEG": "jpg", "PNG": "png", "GIF": "gif", "WEBP": "webp", "BMP": "bmp"}
 _MAX_PREVIEWS = 5
-
-
-def _image(data: bytes, seq: int = 0) -> str | ScreenFrame:
-    try:
-        with Image.open(io.BytesIO(data), formats=list(_FORMATS)) as image:
-            if image.width * image.height > 32_000_000:
-                raise AttachmentError("图片超过 3200 万像素，请缩小后重发。")
-            if not seq:
-                suffix = _FORMATS[image.format]
-                image.verify()
-                return suffix
-            image.thumbnail((1280, 1280))
-            preview = ImageOps.exif_transpose(image).convert("RGB")
-            buf = io.BytesIO()
-            preview.save(buf, "JPEG", quality=88)
-            return ScreenFrame(buf.getvalue(), preview.width, preview.height, seq)
-    except AttachmentError:
-        raise
-    except Exception:  # noqa: BLE001 - malformed image errors can include arbitrary metadata
-        raise AttachmentError("图片损坏或格式不支持，请重新发送。") from None
 
 
 async def stage(client, root: Path, job: dict, cfg) -> None:
@@ -49,7 +26,7 @@ async def stage(client, root: Path, job: dict, cfg) -> None:
         content = await client.download(item, remaining)
         remaining -= len(content)
         if item["type"] == 2:
-            suffix = await asyncio.to_thread(_image, content)
+            suffix = await asyncio.to_thread(task_files.image, content)
             name = f"图片-{i}.{suffix}"
             task_files.validate_name(name, seen, cfg)
         files.append((name, content))
@@ -103,7 +80,7 @@ def references(root: Path, task_id: str, inputs: list[str], cfg) -> tuple[str, l
             slots -= 1
             if len(previews) < _MAX_PREVIEWS and task_files.TYPES[path.suffix.lower()].startswith("image/"):
                 try:
-                    frame = _image(data, -len(previews) - 1)
+                    frame = task_files.image(data, -len(previews) - 1)
                 except AttachmentError:
                     continue  # Keep non-previewable originals accessible by path.
                 previews.append((str(path), frame))

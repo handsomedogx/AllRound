@@ -91,13 +91,13 @@ def test_phone_history_uses_its_own_device_and_transfers_to_bar(target):
     bar._draft.set.assert_called_once_with("继续")
 
 
-def test_cooperation_requires_explicit_live_selection(monkeypatch):
+def test_cooperation_requires_setup_and_explicit_phone_selection(monkeypatch):
     bar = bar_stub()
     bar._warn = Mock()
-    bar.mode = "local"
+    bar.snapshot["needs_setup"] = True
     bar._choose_target(PHONE.serial, cooperative=True)
     assert bar.target == Target()
-    bar.mode = "live"
+    bar.snapshot["needs_setup"] = False
     bar._choose_target("", cooperative=True)
     assert bar.target == Target() and bar._warn.call_count == 2
     bar._choose_target(PHONE.serial)
@@ -194,7 +194,7 @@ def _native_controls(monkeypatch):
         bar.active = None
         bar._redraw_rich_bar()
         bar.entry.focus_force = Mock()
-        _check_local_mode(bar)
+        _check_setup_required(bar)
         _check_phone_drawer(bar, monkeypatch)
         _check_session_drawer(bar, monkeypatch)
         _check_preview_card(bar, monkeypatch)
@@ -699,14 +699,14 @@ def _check_phone_drawer(bar, monkeypatch):
         assert int(pos["x"]) > slot_end and int(pos["width"]) > bar._sp(130)
 
 
-def _check_local_mode(bar):
-    bar.mode = "local"
+def _check_setup_required(bar):
+    bar.snapshot["needs_setup"] = True
     bar._toggle_targets()
     rows = [w for w in widgets(bar._drawer_win) if "text" in w.keys()]
-    assert any("start-live.bat" in w["text"] for w in rows)
+    assert any("请先保存模型配置" in w["text"] for w in rows)
     bar._async.assert_not_called()
     bar._close_drawer()
-    bar.mode = "live"
+    bar.snapshot["needs_setup"] = False
 
 
 if __name__ == "__main__":

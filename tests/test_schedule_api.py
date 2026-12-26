@@ -17,7 +17,7 @@ FORM = {
 
 
 def console(path, *, live=False):
-    settings = Settings(live=live, data_root=path)
+    settings = Settings(live=live, data_root=path, model="test" if live else "")
     engine = Mock(
         version="test", screen_size=Mock(return_value=None),
         run=AsyncMock(return_value="已检查"), close=AsyncMock(),

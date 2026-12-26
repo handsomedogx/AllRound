@@ -51,8 +51,6 @@ class MailDialog:
         line = owner._frame(head)
         line.pack(fill="x")
         owner._label(line, "邮件任务", 19, bold=True).pack(side="left")
-        mode = "模型模式" if self.mode == "live" else "本地模式"
-        owner._label(line, mode + "  ·  Windows", 12, color="secondary").pack(side="left", padx=sp(10))
         owner._button(line, "刷新状态", self.refresh, kind="link").pack(side="right")
         self.status = owner._label(head, color="action", bold=True, anchor="w", width=1)
         self.status.pack(fill="x", pady=(sp(7), sp(2)))
@@ -220,8 +218,6 @@ class MailDialog:
             )
             self._show_attachment_options()
             self._show_model_options()
-        else:
-            self._hint(choices, "本地模式仅执行内置指令。")
         o._frame(self.body, height=sp(10)).pack()
         advanced = o._panel(self.body, top=8)
         title = o._frame(advanced)

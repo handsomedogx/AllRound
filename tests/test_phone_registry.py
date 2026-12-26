@@ -81,6 +81,89 @@ def test_default_remembers_authorized_device_and_survives_missing_adb(tmp_path, 
     assert not registry.default_serial()
 
 
+def test_remove_hides_stale_adb_entries_until_authorized_again(tmp_path, devices):
+    registry = PhoneRegistry(tmp_path)
+    registry.handle({"action": "remove", "serial": "phone-B"})
+    registry.handle({"action": "remove", "serial": "phone-C"})
+    registry.handle({"action": "default", "serial": "phone-A"})
+    reloaded = PhoneRegistry(tmp_path)
+    assert [row["serial"] for row in reloaded.handle()["devices"]] == ["phone-A"]
+    assert reloaded.default_serial() == "phone-A"
+    devices[1]["state"] = "device"
+    assert reloaded.handle()["devices"][1] == {**devices[1], "alias": "", "remembered": False}
+    devices[1]["state"] = "offline"
+    assert [row["serial"] for row in registry.handle()["devices"]] == ["phone-A", "phone-B"]
+    android.subprocess.run.assert_not_called()
+
+
+def test_disconnect_targets_one_wireless_phone_and_keeps_preferences(tmp_path, devices, monkeypatch):
+    registry = PhoneRegistry(tmp_path)
+    devices.append({"serial": ADDRESS, "model": "WiFi", "state": "device"})
+    registry.handle({"action": "default", "serial": ADDRESS, "alias": "备用"})
+    before = registry.path.read_bytes()
+    adb = Mock(side_effect=lambda *args, **kwargs: devices.pop())
+    monkeypatch.setattr(android, "_adb", adb)
+    result = registry.handle({"action": "disconnect", "serial": ADDRESS})
+    adb.assert_called_once_with("disconnect", ADDRESS, timeout=5)
+    assert registry.path.read_bytes() == before and result["default_serial"] == ADDRESS
+    assert result["devices"][0]["state"] == "device"
+    assert result["devices"][-1]["state"] == "offline" and result["devices"][-1]["alias"] == "备用"
+
+
+@pytest.mark.parametrize("serial", ["", None, "phone-A", "127.0.0.1:5555", "8.8.8.8:123", ADDRESS])
+def test_disconnect_requires_an_online_lan_address(tmp_path, devices, serial):
+    devices.append({"serial": ADDRESS, "state": "offline"})
+    with pytest.raises(ValueError):
+        PhoneRegistry(tmp_path).handle({"action": "disconnect", "serial": serial})
+    android.subprocess.run.assert_not_called()
+
+
+def test_disconnect_checks_response_by_refreshing_inventory(tmp_path, devices, monkeypatch):
+    devices.append({"serial": ADDRESS, "state": "device"})
+    monkeypatch.setattr(android, "_adb", Mock(return_value=b"error: no such device"))
+    with pytest.raises(ValueError, match="仍在线"):
+        PhoneRegistry(tmp_path).handle({"action": "disconnect", "serial": ADDRESS})
+
+
+@pytest.mark.parametrize("state", ["device", "offline", "unauthorized", None])
+def test_remove_clears_saved_alias_and_default_but_keeps_live_connections(tmp_path, devices, state):
+    registry = PhoneRegistry(tmp_path)
+    registry.handle({"action": "default", "serial": "phone-A", "alias": "主手机"})
+    phone = devices[0]
+    if state is None:
+        devices.remove(phone)
+    else:
+        phone["state"] = state
+    result = registry.handle({"action": "remove", "serial": "phone-A"})
+    assert result["default_serial"] == registry.default_serial() == ""
+    assert json.loads(registry.path.read_text(encoding="utf-8"))["devices"] == []
+    if state == "device":
+        assert result["devices"][0] == {**phone, "alias": "", "remembered": False}
+    else:
+        assert all(row["serial"] != "phone-A" for row in result["devices"])
+        devices[:] = [{**phone, "state": "offline"}]
+        assert not PhoneRegistry(tmp_path).handle()["devices"]
+    android.subprocess.run.assert_not_called()
+
+
+@pytest.mark.parametrize("serial", ["missing", "phone-A", "invalid serial", "", None])
+def test_remove_rejects_unknown_or_unsaved_online_device(tmp_path, devices, serial):
+    registry = PhoneRegistry(tmp_path)
+    with pytest.raises(ValueError):
+        registry.handle({"action": "remove", "serial": serial})
+    assert not registry.path.exists()
+
+
+def test_online_phone_stays_visible_when_preferences_are_read_only(tmp_path, devices, monkeypatch):
+    registry = PhoneRegistry(tmp_path)
+    registry.handle({"action": "remove", "serial": "phone-C"})
+    devices[2]["state"] = "device"
+    monkeypatch.setattr(phone_registry.os, "replace", Mock(side_effect=PermissionError()))
+    assert registry.handle()["devices"][2]["serial"] == "phone-C"
+    with pytest.raises(ValueError, match="保存"):
+        registry.handle({"action": "remove", "serial": "phone-B"})
+
+
 @pytest.mark.parametrize("serial", ["phone-B", "phone-C", "stale", "phone-A", None])
 def test_require_a_single_authorized_device_to_add(tmp_path, devices, serial):
     devices.append(devices[0].copy())
@@ -165,7 +248,10 @@ def test_wireless_requires_explicit_private_ip_and_port(tmp_path, address):
     android.subprocess.run.assert_not_called()
 
 
-@pytest.mark.parametrize("code", [123456, "12345", "１２３４５６", "123456\n", "123456;test", None])
+@pytest.mark.parametrize("code", [
+    123456, "12345", "１２３４５６",  # noqa: RUF001 - Full-width digits must be rejected.
+    "123456\n", "123456;test", None,
+])
 def test_pair_requires_six_ascii_digits(tmp_path, code):
     with pytest.raises(ValueError, match="六位"):
         PhoneRegistry(tmp_path).handle({"action": "pair", "address": ADDRESS, "code": code})

@@ -104,10 +104,15 @@ h1 { font-size: 17px; font-weight: 600; }
 #conversation-apply.remove { background: var(--danger); }
 #conversation-apply.remove:enabled:hover { background: #8c302a; }
 #archive-hint { margin: 0 3px 9px; color: var(--teal); font-size: 13px; }
-#mode { background: #e4f5ef; color: var(--teal); border-radius: 6px; padding: 3px 9px; font-size: 12px; }
+#device-label { flex: none; border-radius: 6px; padding: 3px 9px; font-size: 12px; }
 #model-name { max-width: 22vw; color: var(--muted); font-size: 13px; }
 .settings-button { flex: none; padding: 0 12px; border: 1px solid var(--line); font-size: 13px; }
 .settings-button .icon { width: 16px; }
+#bar-enabled { gap: 9px; }
+#bar-enabled i { width: 29px; border-radius: 10px; padding: 3px; background: #84939b; }
+#bar-enabled i::after { content: ""; display: block; width: 11px; height: 11px; border-radius: 50%; background: white; }
+#bar-enabled[aria-checked=true] i { background: var(--teal); }
+#bar-enabled[aria-checked=true] i::after { margin-left: auto; }
 #warning, #active { padding: 8px 24px; text-align: center; font-size: 13px; }
 #active { justify-content: center; color: var(--teal); background: #f0f8f6; }
 #active-link:hover { text-decoration: underline; }
@@ -179,6 +184,18 @@ article button { min-height: 28px; border-radius: 6px; font-size: 13px; color: v
 #latest { position: absolute; left: 50%; bottom: 100%; transform: translateX(-50%); background: white; border: 1px solid var(--line); box-shadow: 0 2px 12px #243b5014; padding: 0 12px; border-radius: 24px; font-size: 13px; }
 #composer { border: 1px solid #cbd9df; border-radius: 16px; padding: 14px 15px 12px; box-shadow: 0 3px 16px #243b5009; background: white; }
 #composer:focus-within, .search:focus-within { border-color: #54ab9b; box-shadow: 0 0 0 3px #01817110; }
+#composer.dropping { background: #f1fbf8; border-color: var(--teal); border-style: dashed; }
+#pending-files { margin-bottom: 10px; }
+#file-summary { font-size: 12px; color: var(--muted); margin-bottom: 5px; }
+.file-list { display: flex; flex-wrap: wrap; gap: 6px; }
+#file-list { max-height: min(100px, 16dvh); overflow-y: auto; }
+article .file-list { justify-content: end; margin-top: 6px; }
+.file-item { display: flex; align-items: center; gap: 7px; max-width: min(100%, 310px); padding: 2px 9px; min-height: 32px; font-size: 13px; color: #264f50; background: #eff6f5; border-radius: 9px; }
+.file-item .icon { width: 16px; height: 16px; color: var(--teal); }
+.file-item bdi { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.file-item small { flex: none; color: var(--muted); font-size: 12px; }
+.file-item button { flex: none; width: 32px; min-height: 32px; margin-right: -7px; }
+.file-item button:hover { background: #dbeae7; }
 #new-route, #new-target, #new-phone-row { display: flex; align-items: center; gap: 8px; min-width: 0; }
 #new-route { margin-bottom: 10px; flex-wrap: wrap; font-size: 13px; }
 #new-target { background: #f2f6f6; border: 0; border-radius: 10px; margin: 0; padding: 3px; gap: 2px; }
@@ -190,31 +207,63 @@ article button { min-height: 28px; border-radius: 6px; font-size: 13px; color: v
 #new-phone { flex: 1; min-width: 0; width: 0; font: inherit; color: inherit; background: white; border: 1px solid var(--line); border-radius: 8px; padding: 6px; }
 #new-phone-row button, .use-default { padding-inline: 6px; color: var(--teal); }
 textarea { display: block; resize: none; width: 100%; font-size: 15px; line-height: 1.65; padding: 0 3px; }
-.bottom { margin-top: 9px; gap: 14px; }
+.bottom { margin-top: 9px; gap: 10px; }
 #shortcut-wrap { position: relative; margin-right: auto; }
-#quick { font-size: 13px; background: #f3f6f7; color: #3f5965; padding-inline: 10px; }
+#attach, #quick { font-size: 13px; background: #f3f6f7; color: #3f5965; padding-inline: 10px; }
+#attach:enabled:hover, #quick:enabled:hover { color: var(--teal); background: #e9f3f1; }
 #quick .icon { width: 15px; }
 #shortcuts { position: absolute; bottom: calc(100% + 8px); left: 0; z-index: 1; border: 1px solid var(--line); box-shadow: 0 5px 24px #1026301a; padding: 6px; background: white; border-radius: 12px; max-height: 40dvh; overflow: auto; }
 #shortcuts button { justify-content: start; padding: 0 13px; width: 169px; min-height: 38px; }
 #submit { padding-inline: 17px; min-height: 36px; }
 kbd { font: 12px "Segoe UI", sans-serif; color: var(--muted); }
-#hint { font-size: 12px; text-align: center; color: var(--muted); margin: 9px 0 0; overflow-wrap: anywhere; }
-body[data-mode=live] #mode, .notice { color: #824809; background: #fff2db; }
-body[data-mode=live] #hint { color: #895112; }
+#hint { font-size: 12px; text-align: center; color: #895112; margin: 9px 0 0; overflow-wrap: anywhere; }
+#device-label, .notice { color: #824809; background: #fff2db; }
 dialog { width: min(500px, 92vw); border: 0; padding: 24px; border-radius: 16px; color: var(--text); box-shadow: 0 10px 70px #0918323d; line-height: 1.7; }
 dialog::backdrop { background: #12213566; }
 .dialog-top { justify-content: space-between; }
 code { font: 13px/1.8 Consolas, monospace; }
 dialog, #toast, .notice { overflow-wrap: anywhere; }
-dialog .notice { border-radius: 9px; padding: 12px 16px; }
 #toast { position: fixed; z-index: 6; pointer-events: none; bottom: 24px; left: 50%; transform: translateX(-50%); width: max-content; max-width: 92vw; padding: 11px 20px; border-radius: 10px; background: var(--text); color: white; box-shadow: 0 4px 12px #19374c22; }
 
 #mail-dialog, #model-dialog, #wechat-dialog, #settings-dialog { width: min(570px, 94vw); max-height: 94dvh; padding: 0; font-size: 13px; line-height: 1.55; }
 dialog .dialog-top { padding: 15px 22px 10px; }
-#mail-mode, #model-mode, #wechat-mode { margin-right: auto; color: var(--muted); font-size: 12px; }
-#model-info { padding: 10px 12px; background: #f0f8f6; color: var(--teal); border-radius: 9px; }
-#model-fields small { display: block; margin-top: 4px; }
-#model-clear-row { margin-top: 7px; }
+.dialog-caption { margin-right: auto; color: var(--muted); font-size: 12px; }
+.setting-row { display: flex; align-items: center; gap: 4px; }
+.settings-section { min-width: 0; }
+.settings-section summary {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  cursor: pointer; color: #315159; font-weight: 500; list-style: none; border-radius: 9px;
+  padding: 10px 14px; background: #f4f8f8;
+}
+.settings-section summary::-webkit-details-marker { display: none; }
+.settings-section summary::after {
+  content: ""; flex: none; width: 7px; height: 7px; border: solid currentColor; border-width: 0 1.5px 1.5px 0;
+  transform: translateY(-2px) rotate(45deg);
+}
+.settings-section summary:hover, .settings-section details[open] > summary, .settings-section[open] > summary {
+  color: var(--teal); background: #edf5f3;
+}
+.settings-section[open] > summary::after, .settings-section details[open] > summary::after {
+  transform: translateY(2px) rotate(225deg);
+}
+.option-list, #wechat-settings, .station-body { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }
+.option-list { margin: 12px 2px 2px; }
+dialog .info-button {
+  padding: 0; flex: none; width: 24px; min-height: 24px; margin: -2px 0; border-radius: 50%; color: var(--muted);
+}
+dialog .info-button .icon { width: 16px; height: 16px; }
+dialog .info-button:is(:hover, :focus-visible) { color: var(--teal); background: #e5f2ef; }
+dialog [role=tooltip] {
+  position: fixed; z-index: 3; left: 0; top: 0; width: max-content; max-width: min(290px, 100vw - 16px);
+  padding: 9px 12px; color: white; background: #233c43; box-shadow: 0 4px 16px #10263026;
+  border-radius: 8px; font-size: 13px; font-weight: 400; line-height: 1.6;
+}
+.profile-row { display: flex; gap: 8px; align-items: center; }
+.profile-row select {
+  flex: 1; min-width: 0; height: 36px; padding: 0 8px; color: var(--teal);
+  background: #f4f8f8; border: 1px solid #cbd9df; border-radius: 8px; font: inherit;
+}
+#profile-delete { color: #a23232; }
 dialog fieldset { display: grid; gap: 12px; margin: 0; padding: 0 22px 15px; border: 0; min-width: 0; }
 dialog fieldset label { display: block; min-width: 0; font-weight: 500; }
 dialog fieldset small { color: var(--muted); font-weight: 400; font-size: 12px; }
@@ -222,77 +271,119 @@ dialog fieldset input:not([type=checkbox]), #mail-senders {
   display: block; width: 100%; padding: 7px 10px; margin-top: 5px; height: auto;
   border: 1px solid #cbd9df; border-radius: 8px; font-size: 14px; line-height: 1.5; font-weight: 400;
 }
-dialog fieldset input:focus-visible, #mail-senders:focus-visible, #mail-servers summary:focus-visible {
+dialog input:focus-visible, #mail-senders:focus-visible, .settings-section summary:focus-visible {
   outline: 2px solid #47bda6; outline-offset: 1px;
 }
-dialog fieldset label:is(.mail-check, .model-check, .wechat-check, .bar-check) { display: flex; align-items: center; gap: 8px; cursor: pointer; }
-dialog fieldset input[type=checkbox] { flex: none; width: 16px; height: 16px; margin: 0; accent-color: var(--teal); }
+dialog label:is(.mail-check, .model-check, .wechat-check, .bar-check) { display: flex; align-items: center; gap: 8px; cursor: pointer; }
+dialog input[type=checkbox] { flex: none; width: 16px; height: 16px; margin: 0; accent-color: var(--teal); }
 .mail-check:has(input:disabled) { color: var(--muted); }
 .mail-enable { font-size: 14px; }
 .mail-pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
-#mail-servers summary { cursor: pointer; color: var(--teal); width: fit-content; }
 #mail-servers .mail-pair { grid-template-columns: minmax(0, 1fr) 85px; margin: 8px 0; }
-.mail-options > small { display: block; margin: 2px 0 0 24px; }
-.mail-options > label:not(:first-child) { margin-top: 9px; }
-#mail-phone, #mail-file-limits, #wechat-file-limits { margin: 8px 0 13px 24px; }
-#mail-phone > div, .wechat-phone, #wechat-pin-form { display: flex; gap: 10px; align-items: flex-end; }
-#mail-phone label, .wechat-phone label, #wechat-pin-form label { flex: 1; }
-#mail-phone > small, #mail-file-limits > small, #wechat-file-limits > small { display: block; margin-top: 4px; }
-#mail-refresh, #wechat-refresh { min-height: 37px; padding-inline: 10px; border: 1px solid var(--line); }
-body[data-mode=live] #mail-model-hint { color: #895112; }
-.mail-example, .wechat-example { border-radius: 9px; padding: 10px 12px; background: #f0f8f6; }
-.mail-example code { color: var(--teal); font-weight: 600; }
-.mail-example small, .mail-status span { display: block; }
+.device-input, #wechat-pin-form { display: flex; gap: 10px; align-items: flex-end; }
+#wechat-pin-form label, .device-input input { flex: 1; }
+#mail-refresh, #wechat-refresh { flex: none; min-height: 37px; padding-inline: 10px; border: 1px solid var(--line); }
 #wechat-dialog { overflow-y: auto; overscroll-behavior: contain; }
-#wechat-local { margin: 0 22px 22px; }
 .wechat-account { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; padding: 15px; border-radius: 12px; background: #f0f8f6; }
 .wechat-account > div:first-child { flex: 1 1 190px; min-width: 0; }
 .wechat-account strong { color: var(--teal); font-size: 14px; }
-.wechat-account small, .wechat-intro small, #wechat-device-info { display: block; margin-top: 4px; }
+.wechat-account small:not(:empty), #wechat-device-info:not(:empty), #mail-device-info:not(:empty) { display: block; margin-top: 4px; }
 .wechat-buttons { display: flex; gap: 6px; flex-wrap: wrap; }
 .wechat-buttons button { padding-inline: 11px; }
 #wechat-qr { width: 100%; height: 204px; object-fit: contain; image-rendering: pixelated; }
 #wechat-pin-form { flex-basis: 100%; min-width: 0; }
 #wechat-pin-form input { background: white; }
 #wechat-pin-form button { min-height: 37px; padding-inline: 18px; }
-#wechat-settings .notice { margin: 8px 0 12px; }
-#wechat-progress-hint, #wechat-file-hint { display: block; margin: 3px 0 12px 24px; }
-.wechat-example { margin-top: 8px; }
 .wechat-check { font-size: 14px; }
 .mail-controls, .model-controls, .wechat-controls { padding: 11px 22px 16px; border-top: 1px solid var(--line); background: white; }
 @media (min-height: 560px) {
   .mail-controls, .model-controls, .wechat-controls { position: sticky; bottom: 0; }
   #mail-dialog, #model-dialog, #wechat-dialog { scroll-padding-bottom: 136px; }
 }
-.mail-status, .model-test-hint, .wechat-status { font-size: 12px; color: var(--muted); }
-.wechat-status span { display: block; }
+.mail-status, .wechat-status { font-size: 12px; color: var(--muted); }
+.wechat-status span, .mail-status span { display: block; }
 #mail-feedback, #model-feedback, #wechat-feedback { color: var(--teal); margin-top: 6px; }
 #mail-feedback.error, #model-feedback.error, #wechat-feedback.error { color: var(--danger); }
 .mail-actions, .model-actions, .wechat-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 10px; }
-.mail-actions button, .model-actions button, .wechat-actions button { padding: 0 17px; min-height: 36px; }
-#mail-test, #model-test { border: 1px solid var(--line); }
+.mail-actions button, .model-actions button:not(.info-button), .wechat-actions button { padding: 0 17px; min-height: 36px; }
+#model-feedback:empty + .model-actions { margin-top: 0; }
+#mail-test, .model-actions .setting-row { border: 1px solid var(--line); border-radius: 9px; }
+.model-actions .setting-row { gap: 0; padding-right: 6px; }
+.model-actions #model-test { padding-right: 6px; }
 
 #settings-dialog, #schedules-dialog { overflow-y: auto; overscroll-behavior: contain; scroll-padding-top: 62px; }
 :is(#settings-dialog, #schedules-dialog) .dialog-top { position: sticky; top: 0; z-index: 1; background: white; }
 #settings-dialog [role=status], #schedules-feedback { color: var(--teal); font-size: 12px; }
 #settings-dialog [role=status].error, #schedules-feedback.error { color: var(--danger); }
-#bar-fields { gap: 4px; border-bottom: 1px solid var(--line); }
-#bar-fields > :is(small, #bar-feedback) { margin-left: 24px; }
-#bar-fields small + .bar-check { margin-top: 9px; }
-#bar-fields #preview-state { color: #895112; }
-#system-status { color: var(--teal); background: #f0f8f6; padding: 10px 12px; border-radius: 9px; margin-bottom: 10px; }
+.station-body { padding: 0 22px 20px; gap: 16px; }
+.remote-view :is(.settings-button, #schedules-open, #new-manage, #multi-toggle, #conversation-open, .chat-manage) { display: none; }
+.remote-view .history-tools { margin-top: 2px; }
+#remote-logout { flex: none; padding: 0 11px; color: var(--teal); border: 1px solid #c7dfdb; font-size: 13px; }
+#tunnel-indicator { color: var(--teal); font-size: 12px; min-height: 24px; text-decoration: underline; text-underline-offset: 3px; }
+#tunnel-state { margin-left: auto; font-size: 12px; color: var(--teal); }
+#tunnel-note, .tunnel-actions span { color: var(--muted); }
+#tunnel-install { padding: 10px 12px; border-radius: 9px; background: #fff6e9; color: #824809; }
+#tunnel-install p { margin-top: 6px; font-size: 12px; }
+#tunnel-install a, .route-instructions a { color: var(--teal); text-decoration: underline; text-underline-offset: 2px; }
+#tunnel-fields { padding: 0; gap: 10px; }
+#tunnel-kind { display: flex; padding: 3px; border-radius: 10px; background: #edf3f2; }
+#tunnel-settings #tunnel-kind button { flex: 1; border: none; color: var(--muted); min-height: 32px; }
+#tunnel-settings #tunnel-kind button[aria-pressed=true] {
+  color: var(--teal); background: white; font-weight: 600; box-shadow: 0 1px 3px #19374c1c;
+}
+#tunnel-fixed { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; }
+#tunnel-fixed small { margin-top: -5px; }
+#tunnel-fixed .bar-check { font-size: 13px; }
+.route-instructions { border: 1px solid var(--line); padding: 10px 12px; border-radius: 10px; line-height: 1.6; }
+.route-instructions .setting-row { justify-content: space-between; margin: 5px 0; flex-wrap: wrap; }
+#tunnel-origin { user-select: all; color: var(--teal); font-weight: 600; }
+.route-instructions strong { font-size: 12px; color: #895112; font-weight: 500; }
+#tunnel-edit-actions { justify-content: end; }
+#clear-tunnel { margin-right: auto; }
+#tunnel-settings #save-tunnel { color: var(--teal); border-color: #b5dcd4; }
+#tunnel-credentials { display: grid; gap: 12px; grid-template-columns: 132px minmax(0, 1fr); align-items: center; }
+#tunnel-qr { width: 100%; image-rendering: pixelated; }
+.tunnel-fields { display: grid; grid-template-columns: minmax(0, 1fr); gap: 5px; }
+.tunnel-fields input { flex: 1; padding: 7px; border-radius: 6px; background: #f4f8f8; }
+#tunnel-code { font: 600 14px/1.5 Consolas, monospace; }
+.tunnel-fields label:not(:first-child) { margin-top: 6px; }
+.tunnel-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.tunnel-actions span { font-size: 12px; margin-right: auto; }
+#tunnel-settings button { flex: none; padding-inline: 10px; border: 1px solid var(--line); }
+#tunnel-settings .primary { border-color: transparent; }
+#tunnel-stop { border-color: #eed7d4; }
+body.login-page { display: grid; grid-template-columns: 1fr; place-items: center; overflow: auto; background: #f3f8f7; padding: 22px 16px; }
+.login-page main { width: min(410px, 100%); min-width: 0; gap: 12px; padding: clamp(22px, 6vw, 36px);
+  background: white; border: 1px solid var(--line); border-radius: 20px; box-shadow: 0 14px 54px #2349400c; }
+.login-page .brand { padding: 0; height: auto; margin-bottom: 13px; }
+.login-page h1 { font-size: 22px; }
+.login-page p, .login-page small { color: var(--muted); }
+.login-page small { margin-top: 8px; }
+.login-page label { display: block; margin: 10px 0 6px; font-weight: 600; }
+.login-input { display: flex; border: 1px solid #cbd9df; border-radius: 9px; padding: 6px 10px; }
+.login-input:focus-within { border-color: #40ad9b; box-shadow: 0 0 0 3px #00736815; }
+#access-code { flex: 1; font: 16px/1.6 Consolas, monospace; }
+#toggle-code { padding-inline: 6px; flex: none; color: var(--teal); }
+#login-error { color: var(--danger); font-size: 13px; margin-top: 10px; }
+#login { width: 100%; min-height: 45px; margin-top: 20px; font-size: 15px; }
+#preview-state { color: #895112; margin: -10px 0 0 24px; }
+#system-status { color: var(--teal); }
+#system-status::before { content: ""; display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: currentColor; margin: 0 7px 2px 0; }
 .bar-check { font-size: 14px; }
-#phone-fields { padding-block: 15px 21px; gap: 9px; grid-template-columns: minmax(0, 1fr); }
+#phone-fields { padding: 12px 0 0; gap: 9px; grid-template-columns: minmax(0, 1fr); }
 .phone-heading { display: flex; gap: 10px; justify-content: space-between; align-items: center; }
-.phone-heading span { flex: none; font-size: 12px; }
+.phone-heading > span { flex: none; font-size: 12px; }
+.phone-card .phone-heading > span { margin-left: auto; }
 .phone-state { color: #895112; }
-#phone-fields button { padding-inline: 10px; border: 1px solid var(--line); background: white; }
-#phone-fields button:enabled:hover { background: #edf4f3; }
-#phones-refresh, #phone-fields summary, #usb-help a { color: var(--teal); cursor: pointer; }
+#phone-fields button:not(.info-button) { padding-inline: 10px; }
+#phone-fields button:not(.info-button, .primary, .stop) { border: 1px solid var(--line); }
+#phone-fields .phone-heading .stop { min-height: 28px; padding-inline: 5px; flex: none; }
+#phones-refresh, #usb-help a { color: var(--teal); }
 #usb-help a { text-decoration: underline; text-underline-offset: 2px; }
-#phone-fields details { background: #f4f8f8; border-radius: 10px; padding: 10px 13px; }
-#usb-help ol { padding-left: 20px; }
-#usb-help li, #wireless-help p, #wireless-feedback { margin-top: 7px; }
+#phone-fields details > .setting-row, #wireless-feedback { margin-top: 10px; }
+#qr-panel { text-align: center; padding-bottom: 6px; }
+#qr-panel .setting-row { justify-content: center; }
+#pair-qr { display: block; width: min(246px, 100%, 53dvh); aspect-ratio: 1; margin: 0 auto; image-rendering: pixelated; }
 #phone-list { display: grid; gap: 9px; }
 #phone-list:empty { display: none; }
 .phone-card { padding: 10px 13px; border: 1px solid var(--line); border-radius: 10px; }
@@ -300,9 +391,9 @@ body[data-mode=live] #mail-model-hint { color: #895112; }
 .phone-edit, #wireless-help form { display: flex; gap: 7px; align-items: flex-end; margin-top: 6px; flex-wrap: wrap; }
 #phone-fields .phone-edit input { flex: 1 1 130px; margin: 0; }
 #wireless-help form { margin: 12px 0 5px; }
-#wireless-help label { flex: 1 1 150px; }
+#wireless-help form > div { flex: 1 1 150px; min-width: 0; }
 #pair-form label:nth-child(2) { flex: 0 1 112px; }
-#phone-fields form button { min-height: 37px; }
+#phone-fields form button:not(.info-button, .stop) { min-height: 37px; }
 
 #schedules-dialog { width: min(620px, 94vw); max-height: 94dvh; padding: 0; font-size: 13px; line-height: 1.6; }
 .schedules-content { padding: 0 22px 20px; }
@@ -325,7 +416,7 @@ body[data-mode=live] #mail-model-hint { color: #895112; }
 .schedule-card .schedule-toolbar { margin-top: 10px; }
 .schedule-toolbar .stop { margin-left: auto; }
 #schedule-fields { padding: 0; grid-template-columns: minmax(0, 1fr); }
-#schedule-live { display: grid; gap: 6px; min-width: 0; }
+#schedule-task { display: grid; gap: 6px; min-width: 0; }
 .schedule-timing { display: flex; flex-wrap: wrap; gap: 10px; align-items: end; }
 .schedule-timing label { flex: 1 1 135px; }
 #schedule-phone-row { flex: 2 1 170px; }
@@ -339,19 +430,29 @@ body[data-mode=live] #mail-model-hint { color: #895112; }
 #schedule-fields .schedule-toolbar button { min-height: 37px; }
 
 @media (min-width: 1171px) and (max-width: 1360px) {
-  #model-name { max-width: 12vw; }
+  header { gap: 9px; padding-inline: 18px; }
+  .settings-button { padding-inline: 9px; }
+  #model-name { max-width: 10vw; }
+}
+@media (min-width: 1171px) and (max-width: 1240px) {
+  #bar-enabled span span { display: none; }
 }
 @media (max-width: 1170px) {
   .settings-button span { display: none; }
   .settings-button { width: 33px; padding: 0; }
+  #bar-enabled { width: auto; border: 0; gap: 6px; padding-inline: 4px; }
+  #bar-enabled > span { display: inline; }
 }
 @media (min-width: 700px) and (max-width: 1170px) {
   #settings-open { width: auto; padding-inline: 10px; }
   #settings-open span { display: inline; }
-  #model-name { max-width: 12vw; }
+  #model-name { max-width: 10vw; }
 }
-@media (min-width: 851px) and (max-width: 930px) {
+@media (min-width: 851px) and (max-width: 1040px) {
   header { padding-inline: 18px; gap: 8px; }
+}
+@media (min-width: 851px) and (max-width: 1040px), (max-width: 750px) {
+  #model-name { display: none; }
 }
 @media (max-width: 850px) {
   body { grid-template-columns: minmax(0, 1fr); }
@@ -363,6 +464,10 @@ body[data-mode=live] #mail-model-hint { color: #895112; }
   header { min-height: 65px; padding: 9px 14px; gap: 9px; }
 }
 @media (max-width: 560px) {
+  #tunnel-credentials { grid-template-columns: minmax(0, 1fr); gap: 4px; }
+  #tunnel-qr { width: min(154px, 100%); margin-inline: auto; }
+  .tunnel-actions span { flex-basis: 100%; }
+  #tunnel-settings button { min-height: 39px; }
   .chat-manage { min-height: 42px; width: 40px; }
   #conversation-menu button, #batch-actions button { min-height: 42px; }
   #conversation-name { font-size: 16px; }
@@ -379,27 +484,43 @@ body[data-mode=live] #mail-model-hint { color: #895112; }
   #new-target { width: 100%; }
   #new-target label { flex: auto; text-align: center; padding-inline: 6px; }
   #new-phone { font-size: 16px; }
-  #phone-fields .phone-edit input, #pair-form label:first-child { flex-basis: 100%; }
+  #phone-fields .phone-edit input, #wireless-help #pair-form > div { flex-basis: 100%; }
   #pair-form label:nth-child(2) { flex: 1; }
-  #phone-fields form button { flex: 1; padding-inline: 6px; min-height: 42px; }
-  dialog .dialog-top, dialog fieldset, .mail-controls, .model-controls, .wechat-controls { padding-inline: 15px; }
-  #mail-fields > .mail-pair, #mail-file-limits .mail-pair, #wechat-file-limits .mail-pair { grid-template-columns: 1fr; }
+  #phone-fields form button:not(.info-button, .stop) { flex: 1; padding-inline: 6px; min-height: 42px; }
+  dialog .dialog-top, dialog fieldset, .mail-controls, .model-controls, .wechat-controls, .station-body { padding-inline: 15px; }
+  #mail-fields > .mail-pair { grid-template-columns: 1fr; }
   dialog fieldset input:not([type=checkbox]), #mail-senders { font-size: 16px; }
-  .mail-actions button, .model-actions button, .wechat-actions button { flex: 1; min-height: 42px; }
+  .mail-actions button, .model-actions button:not(.info-button), .wechat-actions button, .model-actions .setting-row { flex: 1; min-height: 42px; }
+  dialog .info-button { width: 30px; min-height: 30px; margin-block: -5px; }
   #model-name, kbd { display: none; }
   .steps li { gap: 6px; grid-template-columns: 13px 29px 1fr auto; }
   .answer { margin-left: 4px; }
   .question { max-width: 94%; }
   .dock { padding-bottom: 9px; }
+  .bottom { gap: 6px; }
+  #prompt { font-size: 16px; }
+  #attach, #quick, #submit { min-height: 40px; }
+  .file-item button { width: 38px; min-height: 36px; }
   .profile { gap: 6px; }
   .primary { min-height: 38px; }
 }
 @media (max-width: 480px) {
-  #mode { display: none; }
+  #device-label { display: none; }
+  #bar-enabled { flex-direction: column; gap: 3px; font-size: 11px; line-height: 1.3; }
   header { gap: 6px; padding-inline: 10px; }
   .heading .info:has(#conversation-open:not([hidden])) #meta { display: none; }
   .schedule-card .schedule-toolbar { display: grid; grid-template-columns: 1fr 1fr; }
   .schedule-toolbar .stop { margin-left: 0; }
+}
+@media (max-width: 385px) {
+  #attach span { display: none; }
+  #submit { padding-inline: 11px; }
+  header { gap: 3px; padding-inline: 6px; }
+  #bar-enabled { padding-inline: 1px; }
+  #open-side { flex: none; }
+  #phone-fields .phone-heading { gap: 4px; }
+  #phone-fields .phone-heading button:not(.info-button) { padding-inline: 6px; }
+  #phone-fields h3 { font-size: 14px; }
 }
 @media (max-height: 520px) {
   aside { overflow-y: auto; }

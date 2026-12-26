@@ -1,8 +1,9 @@
-"""Model settings shared by both editors. Local tasks never receive provider credentials."""
+"""Model settings shared by the workstation and its two configuration editors."""
 
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
+from uuid import uuid4
 
 from .secure_store import load_config, save_config
 
@@ -76,20 +77,54 @@ class ModelConfig:
         return ModelConfig(url, model, token, capture)
 
     def save(self, data_root: Path) -> None:
-        save_config(data_root / "model.dpapi", asdict(self), "model v1")
+        profiles = ModelProfiles.load(data_root)
+        profiles.activate(profiles.active_id, self)
+        profiles.save(data_root)
 
     @classmethod
     def load(cls, data_root: Path) -> "ModelConfig":
+        return ModelProfiles.load(data_root).active
+
+
+@dataclass
+class ModelProfiles:
+    active_id: str = ""
+    items: dict[str, ModelConfig] = field(default_factory=dict)
+
+    @property
+    def active(self) -> ModelConfig:
+        return self.items.get(self.active_id, ModelConfig())
+
+    def activate(self, key: str, profile: ModelConfig) -> None:
+        self.active_id = key or uuid4().hex
+        self.items[self.active_id] = profile
+
+    def public(self, mode: str) -> dict:
+        return {
+            **self.active.public(mode), "active_id": self.active_id,
+            "profiles": [{"id": key, **item.public(mode)} for key, item in self.items.items()],
+        }
+
+    def save(self, data_root: Path) -> None:
+        save_config(data_root / "model.dpapi", asdict(self), "model v1")
+
+    @classmethod
+    def load(cls, data_root: Path) -> "ModelProfiles":
         try:
             values = load_config(data_root / "model.dpapi", "model v1")
         except FileNotFoundError:
             return cls()
-        return cls().edit(values)
+        if "items" not in values:
+            return cls("default", {"default": ModelConfig().edit(values)})
+        items = {key: ModelConfig().edit(data) for key, data in values["items"].items()}
+        if values.get("active_id") not in items:
+            raise ValueError("找不到当前模型配置。")
+        return cls(values["active_id"], items)
 
 
 @dataclass(frozen=True)
 class Settings:
-    live: bool = False
+    live: bool = True
     data_root: Path = ROOT / "data"
     base_url: str = ""
     model: str = ""
@@ -105,12 +140,16 @@ class Settings:
     def data_dir(self) -> Path:
         return self.data_root / self.mode
 
+    @property
+    def needs_setup(self) -> bool:
+        return self.live and not self.model
+
     @classmethod
-    def load(cls, live: bool, root: Path = ROOT) -> "Settings":
+    def load(cls, live: bool = True, root: Path = ROOT) -> "Settings":
         data_root = root / "data"
         if not live:
-            return cls(data_root=data_root)
+            return cls(live=False, data_root=data_root)
         profile = ModelConfig.load(data_root)
         if not profile.model:
-            raise ModelNotConfigured("请运行 configure.bat 在图形界面保存模型配置后再启动模型模式。")
+            raise ModelNotConfigured("请先保存模型配置。")
         return cls(live=True, data_root=data_root, **asdict(profile))

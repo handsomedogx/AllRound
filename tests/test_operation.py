@@ -35,8 +35,8 @@ def isolated(monkeypatch):
     monkeypatch.setattr(engine.WindowsEngine, "screen_size", lambda _: {"width": 800, "height": 600})
 
 
-def _client(root, **options):
-    config = Settings(data_root=root, **options)
+def _client(root, *, live=False, **options):
+    config = Settings(data_root=root, live=live, **options)
     return TestClient(
         create_app(config), base_url=BASE_URL,
         headers={"X-AllRound": "1", "X-AllRound-Mode": config.mode},

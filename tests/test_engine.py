@@ -293,7 +293,7 @@ def test_resume_sends_only_context_and_current_frame_then_isolates_next_turn(tmp
     assert commands == ["say", "say"]
 
 
-def test_wechat_reference_images_reach_model_separately_from_desktop(tmp_path, monkeypatch):
+def test_reference_images_reach_model_separately_from_desktop(tmp_path, monkeypatch):
     sent = []
 
     def respond(request):
@@ -312,11 +312,11 @@ def test_wechat_reference_images_reach_model_separately_from_desktop(tmp_path, m
     service = engine.WindowsEngine(live=True, data_dir=tmp_path, base_url="https://example.org/v1")
     frames = [engine._synthetic_frame(-1), engine._synthetic_frame(-2)]
     assert asyncio.run(service.run("比较图片", attachment_images=frames)) == "ok"
-    reference = next(m for m in sent[0] if "微信附件参考图" in str(m))
+    reference = next(m for m in sent[0] if "[附件参考图]" in str(m))
     assert sum(c["type"] == "image_url" for c in reference["content"]) == 2
     assert "比较图片" in str(sent[0][-1]) and "image_url" in str(sent[0][-1])
     assert asyncio.run(service.run("下一任务")) == "ok"
-    assert "微信附件参考图" not in str(sent[1])
+    assert "[附件参考图]" not in str(sent[1])
 
 
 def test_bounded_history_prioritizes_latest_outcomes():

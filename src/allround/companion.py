@@ -467,6 +467,8 @@ class FloatingBar(MiniSkydiveWindowsClient):
         if key in {"bar_placeholder", "bar_placeholder_paused"}:
             if self._offline_since:
                 return "工作站未连接，正在重试…"
+            if self.snapshot.get("needs_setup"):
+                return "按 Ctrl+H 打开模型配置"
             if self._archived:
                 return "发送将恢复 · " + _short(self.title, 10)
             if state_of(self.snapshot) == "queued":
@@ -477,7 +479,7 @@ class FloatingBar(MiniSkydiveWindowsClient):
                 return "描述需要电脑和手机协同完成的任务…"
             if self.target.kind == "android":
                 return "输入要在手机上完成的任务…"
-            return "向 AllRound 发送任务…" if self.mode == "live" else "本地模式 · 输入内置指令"
+            return "向 AllRound 发送任务…"
         return LABELS[key] if key in LABELS else super()._t(key, **fmt)
 
     def _status_visual(self, raw_status):
@@ -658,8 +660,8 @@ class FloatingBar(MiniSkydiveWindowsClient):
         if cooperative and not serial:
             self._warn("请先选择协同控制的手机。")
             return
-        if serial and self.mode != "live":
-            self._warn("请运行 start-live.bat 启用手机和协同控制。")
+        if serial and self.snapshot.get("needs_setup"):
+            self._warn("请先保存模型配置。")
             return
         kind = "cooperative" if cooperative else "android"
         target = Target(kind, serial) if serial else Target()
@@ -689,8 +691,8 @@ class FloatingBar(MiniSkydiveWindowsClient):
         add_device(card, "Windows  ·  主屏幕", Target())
         self._button(head, "手机管理", self._open_settings_dialog, kind="link").pack(side="right")
         self._rule(card, pad=self._sp(5))
-        if self.mode != "live":
-            self._label(card, "手机和协同控制需要模型模式，请运行 start-live.bat。", 13, color="amber").pack(
+        if self.snapshot.get("needs_setup"):
+            self._label(card, "请先保存模型配置，再选择手机。", 13, color="amber").pack(
                 anchor="w", pady=self._sp(5)
             )
             self._show_card(win)
@@ -813,7 +815,7 @@ class FloatingBar(MiniSkydiveWindowsClient):
     def _open_console(self, section=None):
         self._close_drawer()
         current = self.active["conversation_id"] if self.active else self.conversation
-        page = section or current
+        page = "model" if self.snapshot.get("needs_setup") else section or current
         url = BASE_URL + "/" + ("#" + page if page else "")
         if not webbrowser.open(url):
             self._warn("请在本机浏览器打开 " + url)
@@ -833,7 +835,7 @@ class FloatingBar(MiniSkydiveWindowsClient):
         if self.mode == data["mode"] == "live":
             self.model = data["model"]
             self.snapshot = {
-                **self.snapshot, "model": self.model,
+                **self.snapshot, "model": self.model, "needs_setup": not data["configured"],
                 "preview_available": data["configured"] and data["record_reasoning"],
             }
             if self._preview:
@@ -864,6 +866,9 @@ class FloatingBar(MiniSkydiveWindowsClient):
 
     def _send_task(self, text):
         if self._sending:
+            return False
+        if self.snapshot.get("needs_setup"):
+            self._open_console("model")
             return False
         if self.conversation in self._session_change:
             self._warn("正在处理会话，请稍后再发送。")

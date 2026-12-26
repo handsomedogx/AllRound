@@ -1,14 +1,13 @@
-"""Loopback-only console for Windows and Android with one durable queue."""
+"""Local workstation and optional authenticated remote task console."""
 
 import asyncio
 import json
-import subprocess
 import re
+import subprocess
 import time
 from collections.abc import Callable
 from contextlib import asynccontextmanager
 from dataclasses import asdict, replace
-from pathlib import Path
 
 from starlette.applications import Starlette
 from starlette.middleware import Middleware
@@ -17,13 +16,14 @@ from starlette.responses import FileResponse, JSONResponse, Response, StreamingR
 from starlette.routing import Route, WebSocketRoute
 
 from . import __version__
-from .config import HOST, PORT, ModelConfig, Settings
-from .mirror import serve_mirror
-from .phone_power import PhonePanel
-from .engine import LOCAL_TASKS, SAFE_APPS, WindowsEngine, test_model_connection
+from .config import HOST, PORT, ModelConfig, ModelProfiles, Settings
+from .engine import LOCAL_TASKS, SAFE_APPS, VISION_CHECK, WindowsEngine, test_model_connection
 from .mail_imap import MailError
 from .mail_service import MailService
+from .mirror import serve_mirror
+from .phone_power import PhonePanel
 from .phone_registry import PhoneRegistry
+from .remote import WEB, RemoteAccess
 from .scheduler import Scheduler
 from .tasks import ConversationsBusy, TaskStore
 from .wechat_client import WeChatError
@@ -31,9 +31,9 @@ from .wechat_service import WeChatService
 from .worker import Worker
 from .workstation import BarPreference, PreviewPreference
 
-WEB = Path(__file__).with_name("dashboard")
 ALLOWED_HOSTS = {f"{HOST}:{PORT}", f"localhost:{PORT}"}
 MAX_BODY = 24 * 1024
+MAX_UPLOAD_BODY = 23 * 1024 * 1024  # 16 MiB of files in base64, plus JSON.
 
 
 def problem(message: str, status: int) -> JSONResponse:
@@ -44,12 +44,12 @@ def console_error(request: Request, mode: str) -> JSONResponse | None:
     if request.headers.get("x-allround") != "1":
         return problem("缺少控制台请求标记。", 403)
     if request.headers.get("x-allround-mode") != mode:
-        return problem("运行模式已变化，请刷新后再试。", 409)
+        return problem("工作站已变化，请刷新后再试。", 409)
     return None
 
 
 class ConsoleBoundary:
-    """Block cross-origin writes and non-local Host names. Never enable CORS."""
+    """Check the listener, origin and session before reading a request body."""
 
     def __init__(self, app, mode: str):
         self.app, self.mode = app, mode
@@ -57,41 +57,6 @@ class ConsoleBoundary:
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http":
             return await self.app(scope, receive, send)
-        request = Request(scope, receive)
-        headers = request.headers
-        host = headers.get("host")
-        # A bookmark or a link from another site may open the public shell.
-        # Only the same-origin page itself may fetch or submit task data.
-        home = (
-            request.method == "GET"
-            and scope["path"] == "/"
-            and headers.get("sec-fetch-mode") == "navigate"
-        )
-        if host not in ALLOWED_HOSTS or (
-            not home
-            and (
-                headers.get("origin", f"http://{host}") != f"http://{host}"
-                or headers.get("sec-fetch-site", "none") not in ("none", "same-origin")
-            )
-        ):
-            return await problem("仅允许本机控制台访问。", 403)(scope, receive, send)
-        if request.method == "POST":
-            if error := console_error(request, self.mode):
-                return await error(scope, receive, send)
-            if headers.get("content-type", "").split(";")[0].strip().lower() != "application/json":
-                return await problem("仅接收 JSON。", 415)(scope, receive, send)
-            data = bytearray()
-            async for part in request.stream():
-                if len(data) + len(part) > MAX_BODY:
-                    return await problem("请求过大。", 413)(scope, receive, send)
-                data.extend(part)
-            try:
-                body = json.loads(data.decode("utf-8"))
-            except (ValueError, UnicodeError, RecursionError):
-                body = None
-            if not isinstance(body, dict):
-                return await problem("请发送有效的 JSON 对象。", 400)(scope, receive, send)
-            request.state.payload = body
 
         async def protected_send(message):
             if message["type"] == "http.response.start":
@@ -112,7 +77,68 @@ class ConsoleBoundary:
                 )
             await send(message)
 
-        await self.app(scope, receive, protected_send)
+        await self.dispatch(scope, receive, protected_send)
+
+    async def dispatch(self, scope, receive, send):
+        request = Request(scope, receive)
+        headers = request.headers
+        host = headers.get("host")
+        gate = scope.get("allround.remote")
+        # A bookmark or a link from another site may open the public shell.
+        # Only the same-origin page itself may fetch or submit task data.
+        home = (
+            request.method == "GET"
+            and scope["path"] == "/"
+            and headers.get("sec-fetch-mode") == "navigate"
+        )
+        if gate:
+            if response := gate.check(request):
+                return await response(scope, receive, send)
+        elif host not in ALLOWED_HOSTS or any(
+            name in headers for name in ("forwarded", "x-forwarded-for", "x-forwarded-proto", "cf-connecting-ip")
+        ) or (
+            not home
+            and (
+                headers.get("origin", f"http://{host}") != f"http://{host}"
+                or headers.get("sec-fetch-site", "none") not in ("none", "same-origin")
+            )
+        ):
+            return await problem("仅允许本机控制台访问。", 403)(scope, receive, send)
+        if request.method == "POST":
+            if error := console_error(request, self.mode):
+                return await error(scope, receive, send)
+            if headers.get("content-type", "").split(";")[0].strip().lower() != "application/json":
+                return await problem("仅接收 JSON。", 415)(scope, receive, send)
+            limit = MAX_UPLOAD_BODY if scope["path"] == "/api/tasks" else MAX_BODY
+            data = bytearray()
+            async for part in request.stream():
+                if len(data) + len(part) > limit:
+                    return await problem("请求过大。", 413)(scope, receive, send)
+                data.extend(part)
+            try:
+                body = json.loads(data.decode("utf-8"))
+            except (ValueError, UnicodeError, RecursionError):
+                body = None
+            if not isinstance(body, dict):
+                return await problem("请发送有效的 JSON 对象。", 400)(scope, receive, send)
+            if len(data) > MAX_BODY:
+                files = body.get("attachments")
+                encoded = sum(
+                    len(item["data"]) for item in files
+                    if isinstance(item, dict) and isinstance(item.get("data"), str)
+                ) if isinstance(files, list) else 0
+                if len(data) - encoded > MAX_BODY:
+                    return await problem("请求过大。", 413)(scope, receive, send)
+            del data
+            request.state.payload = body
+            if gate:
+                # The owner may have stopped the tunnel or rotated the code during an upload.
+                if response := gate.check(request):
+                    return await response(scope, receive, send)
+                if scope["path"] in ("/api/login", "/api/logout"):
+                    return await gate.authenticate(request)(scope, receive, send)
+
+        await self.app(scope, receive, send)
 
 
 def create_app(
@@ -135,29 +161,40 @@ def create_app(
         record_reasoning=settings.record_reasoning,
     )
 
+    def start_services(state):
+        # Queue recovery, timers and inboxes must all wait for the first valid profile.
+        state.worker.start()
+        state.scheduler.start()
+        state.mail.start()
+        if state.wechat:
+            state.wechat.start()
+        if settings.live:
+            state.remote.restore()
+
     @asynccontextmanager
     async def lifespan(app):
         store = TaskStore(settings.data_dir / "tasks.sqlite3")
         worker = Worker(
             store, engine, settings.timeout_s,
-            preview_enabled=settings.live and settings.record_reasoning, desktop_only=not settings.live,
+            preview_enabled=bool(settings.model) and settings.live and settings.record_reasoning,
+            desktop_only=not settings.live,
         )
         app.state.worker = worker
         app.state.phone_panel = PhonePanel()
         app.state.mirrors = set()
+        app.state.remote = RemoteAccess(app, settings.data_root)
         scheduler = app.state.scheduler = Scheduler(worker, live=settings.live)
         app.state.started = time.monotonic()
         mail = app.state.mail = MailService(settings, worker)
         wechat = app.state.wechat = WeChatService(settings, worker) if settings.live else None
         try:
-            worker.start()
-            scheduler.start()
-            mail.start()
-            if wechat:
-                wechat.start()
+            if not settings.needs_setup:
+                start_services(app.state)
             yield
         finally:
             try:
+                await app.state.remote.stop()
+                await app.state.remote.installer.close()
                 await scheduler.close()
                 if wechat:
                     await wechat.close()
@@ -196,12 +233,16 @@ def create_app(
                 if meta else {"id": selected_id, "missing": True}
             )
         ready = worker.ready
-        detail = "已启用模型，可选择 Windows、手机或协同" if settings.live else "内置指令可用"
+        needs_setup = settings.needs_setup and not worker.closing
+        detail = "可选择 Windows、手机或协同" if ready else "任务服务未就绪，请重启。"
         return JSONResponse(
             {
                 "app": "AllRound",
                 "app_version": __version__,
                 "mode": settings.mode,
+                "remote": "allround.remote" in request.scope,
+                "web_attachments": settings.live,
+                "tunnel_running": request.app.state.remote.running,
                 "bar_enabled": bar.bar_enabled,
                 "preview_enabled": preview.preview_enabled,
                 "preview_available": worker.preview is not None,
@@ -210,7 +251,8 @@ def create_app(
                 "version": engine.version,
                 "model": settings.model or None,
                 "ready": ready,
-                "detail": detail if ready else "任务服务未就绪，请重启。",
+                "needs_setup": needs_setup,
+                "detail": "请先保存模型配置。" if needs_setup else detail,
                 "screen": engine.screen_size(),
                 "uptime_s": int(time.monotonic() - request.app.state.started),
                 "queue": worker.store.counts(),
@@ -222,30 +264,65 @@ def create_app(
             }
         )
 
+    async def tunnel_settings(request: Request):
+        if error := console_error(request, settings.mode):
+            return error
+        remote = request.app.state.remote
+        action = ""
+        try:
+            if request.method == "POST":
+                data = request.state.payload
+                action = data.get("action")
+                if action == "stop":
+                    await remote.stop(manual=True)
+                elif not settings.live or not request.app.state.worker.ready:
+                    return problem("请先在本机配置模型并启动工作站。", 409)
+                elif action in ("save", "clear"):
+                    remote.configure(data)
+                elif action == "install":
+                    if remote.running or data.keys() != {"action"}:
+                        return problem("请关闭远程访问后使用本机安装按钮。", 409)
+                    remote.installer.start()
+                elif action == "start":
+                    remote.start(data.get("kind"))
+                elif action not in ("rotate", "reveal"):
+                    return problem("不支持的远程访问操作。", 400)
+            return JSONResponse({"mode": settings.mode, **remote.status(action)})
+        except ValueError as exc:
+            return problem(str(exc), 409)
+
     async def model_settings(request: Request):
         nonlocal settings
         if error := console_error(request, settings.mode):
             return error
         worker = request.app.state.worker
-        if not worker.ready:
+        if worker.closing or (not worker.ready and not settings.needs_setup):
             return problem("服务正在停止。", 503)
         try:
-            warning = ""
-            if settings.live:
-                profile = ModelConfig(settings.base_url, settings.model, settings.token, settings.record_reasoning)
-            else:
-                try:
-                    profile = ModelConfig.load(settings.data_root)
-                except (OSError, ValueError):
-                    profile = ModelConfig()
-                    warning = "无法读取原模型配置。请检查 Windows 账号，重新填写并保存会覆盖原配置。"
+            multi = request.query_params.get("profiles") == "1"
+            profiles = ModelProfiles.load(settings.data_root)
+            if settings.live and not settings.needs_setup and not profiles.items:
+                current = ModelConfig(settings.base_url, settings.model, settings.token, settings.record_reasoning)
+                profiles.activate("default", current)
+
+            def response():
+                return JSONResponse(profiles.public(settings.mode) if multi else profiles.active.public(settings.mode))
+
             if request.method in ("GET", "HEAD"):
-                public = profile.public(settings.mode)
-                if warning:
-                    public["warning"] = warning
-                return JSONResponse(public)
-            edited = profile.edit(request.state.payload)
-            if request.url.path.endswith("/test"):
+                return response()
+            data = request.state.payload
+            key = data.get("profile_id") if multi else profiles.active_id
+            if not isinstance(key, str) or (key and key not in profiles.items):
+                return problem("配置不存在，请重新打开模型配置。", 409)
+            testing = request.url.path.endswith("/test")
+            if multi and data.get("delete") is True:
+                if testing or not key or key == profiles.active_id:
+                    return problem("请先启用其他模型，再删除这套配置。", 400)
+                del profiles.items[key]
+                profiles.save(settings.data_root)
+                return response()
+            edited = profiles.items.get(key, ModelConfig()).edit(data)
+            if testing:
                 if model_test.locked():
                     return problem("已有模型连接测试正在进行。", 409)
                 async with model_test:
@@ -254,14 +331,21 @@ def create_app(
                     )
                 return JSONResponse({"message": message})
             # No await between the busy check and applying the profile to the next job.
-            if settings.live and worker.busy:
+            if settings.live and not settings.needs_setup and worker.busy:
                 return problem("仍有运行或排队中的任务，请等待队列空闲后再保存模型配置。", 409)
-            edited.save(settings.data_root)
+            profiles.activate(key, edited)
+            if multi:
+                profiles.save(settings.data_root)
+            else:
+                edited.save(settings.data_root)
             if settings.live:
+                first_save = settings.needs_setup
                 engine.configure_model(**asdict(edited))
                 settings = replace(settings, **asdict(edited))
                 worker.set_preview(edited.record_reasoning)
-            return JSONResponse(edited.public(settings.mode))
+                if first_save:
+                    start_services(request.app.state)
+            return response()
         except ValueError as exc:
             return problem(str(exc), 400)
         except OSError:
@@ -292,7 +376,7 @@ def create_app(
             return error
         wechat = request.app.state.wechat
         if not wechat:
-            return problem("请运行 start-live.bat 后设置微信任务。", 403)
+            return problem("当前工作站不支持微信任务。", 403)
         if request.method in ("GET", "HEAD"):
             return JSONResponse(wechat.public())
         if not request.app.state.worker.ready:
@@ -395,6 +479,8 @@ def create_app(
         if request.method == "POST" and not request.app.state.worker.ready:
             return problem("服务正在停止。", 503)
         data = request.state.payload if request.method == "POST" else None
+        if data and data.get("action") == "disconnect" and request.app.state.worker.busy:
+            return problem("请在任务队列空闲时断开设备。", 409)
         try:
             result = await asyncio.to_thread(registry.handle, data)
         except ValueError as exc:
@@ -405,7 +491,7 @@ def create_app(
         if error := console_error(request, settings.mode):
             return error
         if not settings.live:
-            return problem("请运行 start-live.bat 后选择手机。", 403)
+            return problem("当前工作站不支持手机控制。", 403)
         from .android import list_devices
 
         try:
@@ -426,7 +512,7 @@ def create_app(
             return error
         worker = request.app.state.worker
         if worker.preview is None:
-            return problem("当前模式未启用模型实时预览。", 403)
+            return problem("未启用模型实时预览。", 403)
         if not worker.ready:
             return problem("任务服务未就绪。", 503)
         if request.method == "HEAD":
@@ -478,7 +564,7 @@ def create_app(
         store = request.app.state.worker.store
         info = store.conversation_info(cid)
         if info is None:
-            return problem("该会话不存在，或属于另一种运行模式。", 404)
+            return problem("未找到该会话。", 404)
         before = request.query_params.get("before")
         turns = store.conversation(cid, before=before, limit=31)
         return JSONResponse(
@@ -540,26 +626,35 @@ def create_app(
             items = worker.store.list_recent(page_size, status=state, offset=offset)
             return JSONResponse({"tasks": items, "page": page, "page_size": page_size, "total": total})
         payload = request.state.payload
-        return enqueue(
-            worker,
+        attachments = payload.get("attachments", [])
+        if not isinstance(attachments, list):
+            return problem("请以列表提交附件。", 400)
+        return await enqueue(
+            request,
             payload.get("text"),
             payload.get("conversation_id"),
             payload.get("target", "windows"),
             payload.get("serial", ""),
+            attachments=attachments,
         )
 
-    def enqueue(worker: Worker, text, conversation_id, target, serial):
+    async def enqueue(request: Request, text, conversation_id, target, serial, *, attachments=None, retry_id=""):
+        worker = request.app.state.worker
         if not isinstance(text, str) or not text.strip():
             return problem("请输入任务内容。", 400)
         text = text.strip()
         if len(text) > 2000 or any(0xD800 <= ord(ch) <= 0xDFFF for ch in text) or "\x00" in text:
             return problem("请提交 2000 字以内的有效文本。", 400)
+        if settings.needs_setup:
+            return problem("请先保存模型配置。", 503)
+        if attachments or retry_id:
+            builtin = text in LOCAL_TASKS or text in SAFE_APPS or text == VISION_CHECK
+            if not settings.live or target != "windows" or serial != "" or builtin:
+                return problem("附件仅支持 Windows 自由文字模型任务。", 422)
         if not settings.live and target in ("android", "cooperative"):
-            return problem("手机控制与跨设备协同需要模型，请先运行 start-live.bat。", 422)
+            return problem("当前工作站不支持手机或协同控制。", 422)
         if not settings.live and text not in LOCAL_TASKS and text not in SAFE_APPS:
-            return problem(
-                "本地模式只支持内置指令。自由文字任务请先配置模型并运行 start-live.bat。", 422
-            )
+            return problem("当前工作站未连接模型。", 422)
         if not worker.ready:
             return problem("服务正在停止，暂时不能提交任务。", 503)
         if worker.store.counts()["queued"] >= 50:
@@ -568,7 +663,16 @@ def create_app(
             # Resolve a default only once, before storing a brand new phone conversation.
             if conversation_id is None and target in ("android", "cooperative") and serial == "":
                 serial = registry.default_serial()
-            task = worker.submit(text, conversation_id, target=target, serial=serial)
+            if attachments or retry_id:
+                gate = request.scope.get("allround.remote")
+                task = await worker.submit_web_files(
+                    text, conversation_id, attachments or [], retry_id,
+                    authorized=(lambda: gate.check(request) is None) if gate else None,
+                )
+            else:
+                task = worker.submit(text, conversation_id, target=target, serial=serial)
+        except PermissionError:
+            return problem("登录已失效，请重新登录。", 401)
         except ValueError as exc:
             return problem(str(exc), 400)
         return JSONResponse(task, status_code=202)
@@ -591,7 +695,10 @@ def create_app(
             return JSONResponse(task, status_code=202 if task["stopping"] else 200)
         if task["status"] in ("running", "queued"):
             return problem("请等待当前任务结束。", 409)
-        return enqueue(worker, task["text"], task["conversation_id"], task["target"], task["serial"])
+        return await enqueue(
+            request, task["text"], task["conversation_id"], task["target"], task["serial"],
+            retry_id=task_id if task.get("attachments") else "",
+        )
 
     async def event_detail(request: Request):
         if error := console_error(request, settings.mode):
@@ -622,6 +729,7 @@ def create_app(
         if request.state.payload.get("only_if_idle") and worker.busy:
             return problem("请等待队列完成，或先手动停止服务。", 409)
         worker.request_stop()
+        await request.app.state.remote.stop()
         shutdown()
         return JSONResponse({"status": "stopping"})
 
@@ -636,6 +744,7 @@ def create_app(
             Route("/style.css", static),
             Route("/app.js", static),
             Route("/api/status", status),
+            Route("/api/tunnel", tunnel_settings, methods=["GET", "POST"]),
             Route("/api/model", model_settings, methods=["GET", "POST"]),
             Route("/api/model/test", model_settings, methods=["POST"]),
             Route("/api/mail", mail_settings, methods=["GET", "POST"]),

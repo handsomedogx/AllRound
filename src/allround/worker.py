@@ -3,10 +3,13 @@
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable, Sequence
+from contextlib import suppress
 from typing import Protocol
+from uuid import uuid4
 
 from skydive_agent.types import ScreenFrame
 
+from . import task_files, web_files
 from .model_calls import ModelCallback
 from .operation import DetailReporter
 from .preview import ModelPreview, ModelPreviewCallback
@@ -44,6 +47,7 @@ class Worker:
         self.preview = ModelPreview() if preview_enabled else None
         self._event = asyncio.Event()
         self._runner: asyncio.Task | None = None
+        self._pruner: asyncio.Task | None = None
         self._active: asyncio.Task | None = None
         self._current: str | None = None
         self._requested_end: tuple[str, str | None] | None = None
@@ -64,6 +68,14 @@ class Worker:
         self.store.recover()
         self._event.set()
         self._runner = asyncio.create_task(self._loop(), name="desktop-queue")
+        if not self._desktop_only:
+            self._pruner = asyncio.create_task(self._prune_web_files(), name="web-cleanup")
+
+    async def _prune_web_files(self) -> None:
+        while True:
+            with suppress(OSError, ValueError):
+                await asyncio.to_thread(task_files.prune, self.store.web_root, self.store.active_web_files())
+            await asyncio.sleep(3600)
 
     def set_preview(self, enabled: bool) -> None:
         if enabled and self.preview is None:
@@ -71,6 +83,10 @@ class Worker:
         elif not enabled and self.preview is not None:
             self.preview.close()
             self.preview = None
+
+    @property
+    def closing(self) -> bool:
+        return self._closing
 
     @property
     def ready(self) -> bool:
@@ -91,6 +107,39 @@ class Worker:
         if not self.ready:
             raise RuntimeError("任务服务未就绪")
         task = self.store.enqueue(text, conversation_id, target=target, serial=serial)
+        self.wake()
+        return task
+
+    async def submit_web_files(
+        self, text: str, conversation_id: str | None, attachments: list, retry_id: str = "",
+        *, authorized: Callable[[], bool] | None = None,
+    ) -> dict:
+        """Publish a job only once its complete, private input directory is ready."""
+        root, task_id = self.store.web_root, uuid4().hex
+        original = self.store.web_manifest(retry_id) if retry_id else []
+        staging = asyncio.create_task(
+            asyncio.to_thread(web_files.stage, root, task_id, attachments, retry_id, original)
+        )
+        try:
+            manifest = await asyncio.shield(staging)
+        except asyncio.CancelledError:
+            # Filesystem writes in a background thread can outlive the request.
+            with suppress(ValueError):
+                await staging
+                await asyncio.to_thread(task_files.cleanup, root, task_id)
+            raise
+        try:
+            if authorized is not None and not authorized():
+                raise PermissionError("登录已失效，请重新登录。")
+            if not self.ready:
+                raise ValueError("服务正在停止，暂时不能提交任务。")
+            if self.store.counts()["queued"] >= 50:
+                raise ValueError("排队任务已满，请稍后再试。")
+            task = self.store.enqueue(text, conversation_id, _id=task_id, web_attachments=manifest)
+        except BaseException:
+            with suppress(ValueError):
+                await asyncio.to_thread(task_files.cleanup, root, task_id)
+            raise
         self.wake()
         return task
 
@@ -149,7 +198,19 @@ class Worker:
             item["conversation_id"], before=task_id, limit=8, skip_media_receipts=wechat
         )
         text = self.prepare_text(item) if self.prepare_text else item["text"]
-        if wechat and self.prepare_attachments and self.store.wechat_files(task_id):
+        if item.get("attachments"):
+            if self._desktop_only or target != "windows":
+                raise RuntimeError("网页附件仅支持 Windows 模型任务。")
+            try:
+                note, images = await asyncio.to_thread(
+                    web_files.references, self.store.web_root, task_id, self.store.web_manifest(task_id)
+                )
+            except ValueError as exc:
+                raise RuntimeError("网页附件不可用，请重新上传。") from exc
+            text += note
+            if images:
+                route["attachment_images"] = images
+        elif wechat and self.prepare_attachments and self.store.wechat_files(task_id):
             note, images = await self.prepare_attachments(item)
             text += note
             if images:
@@ -246,6 +307,9 @@ class Worker:
     async def close(self) -> None:
         self.request_stop()
         try:
+            if self._pruner:
+                self._pruner.cancel()
+                await asyncio.gather(self._pruner, return_exceptions=True)
             if self._runner:
                 await self._runner
         finally:

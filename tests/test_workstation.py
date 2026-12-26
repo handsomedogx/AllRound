@@ -25,7 +25,7 @@ from allround.workstation import (
 
 
 def _client(root, live, *, record_reasoning=True, **kwargs):
-    settings = Settings(live=live, data_root=root, record_reasoning=record_reasoning)
+    settings = Settings(live=live, data_root=root, model="test" if live else "", record_reasoning=record_reasoning)
     engine = Mock(
         version="fake", screen_size=Mock(return_value=None),
         run=AsyncMock(return_value="完成"), close=AsyncMock(),
@@ -285,6 +285,15 @@ def test_phone_preferences_apply_to_new_tasks_only(tmp_path, target, monkeypatch
         assert client.post(path + "/retry", json={}).json()["serial"] == "usb-a"
 
 
+def test_wireless_disconnect_blocked_while_busy(tmp_path, monkeypatch):
+    monkeypatch.setattr(android, "list_devices", Mock(side_effect=AssertionError("unexpected ADB access")))
+    with _client(tmp_path, True) as client:
+        worker = client.app.state.worker
+        monkeypatch.setattr(type(worker), "busy", property(lambda self: True))
+        response = client.post("/api/phones", json={"action": "disconnect", "serial": "192.168.0.5:35700"})
+        assert response.status_code == 409
+
+
 def test_native_poll_exits_only_the_bar(monkeypatch):
     bar = companion.FloatingBar.__new__(companion.FloatingBar)
     bar._quit_app, request = Mock(), Mock()
@@ -307,8 +316,8 @@ def launcher(monkeypatch):
 
 
 def test_launcher_respects_saved_preference_and_no_ui(tmp_path, launcher):
-    settings = Settings(data_root=tmp_path)
-    current = {"mode": "local", "ready": True}
+    settings = Settings(data_root=tmp_path, model="test")
+    current = {"mode": "live", "ready": True}
     BarPreference(False).save(tmp_path)
     launcher.start(settings, current, True)
     BarPreference(True).save(tmp_path)
@@ -319,10 +328,12 @@ def test_launcher_respects_saved_preference_and_no_ui(tmp_path, launcher):
     launcher.show_companion.assert_called_once_with(settings)
 
 
-@pytest.mark.parametrize(("flag", "route"), [("--settings", "/#settings"), ("--console", "/")])
+@pytest.mark.parametrize(("flag", "route"), [
+    ("--settings", "/#settings"), ("--console", "/"), ("--configure", "/#model"),
+])
 def test_settings_launcher_never_switches_active_mode(tmp_path, monkeypatch, launcher, flag, route):
-    settings = Settings(data_root=tmp_path)
-    launcher.start = Mock()
+    settings = Settings(data_root=tmp_path, model="test")
+    launcher.start = Mock(return_value={"mode": "live", "ready": True})
     launcher.status = Mock(side_effect=[{"mode": "live"}, None])
     monkeypatch.setattr(sys, "argv", ["run.py", "start", flag])
     monkeypatch.setattr(Settings, "load", Mock(return_value=settings))
@@ -331,5 +342,6 @@ def test_settings_launcher_never_switches_active_mode(tmp_path, monkeypatch, lau
     Settings.load.assert_not_called()
     launcher.webbrowser.open.assert_called_once_with(BASE_URL + route)
     launcher.main()
-    Settings.load.assert_called_once_with(False)
+    Settings.load.assert_called_once_with(True)
     launcher.start.assert_called_once_with(settings, None, show_ui=False)
+    launcher.webbrowser.open.assert_called_with(BASE_URL + route)

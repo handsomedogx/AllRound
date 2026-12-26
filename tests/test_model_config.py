@@ -2,13 +2,17 @@
 
 import asyncio
 import os
+from contextlib import closing
 from threading import Event
+from unittest.mock import Mock
 
 import pytest
 from starlette.testclient import TestClient
 
 from allround import api
 from allround.config import BASE_URL, ModelConfig, ModelNotConfigured, Settings
+from allround.secure_store import save_config
+from allround.tasks import TaskStore
 
 _URL = "https://vision.example.invalid/v1"
 _KEY = "synthetic-model-credential"
@@ -81,7 +85,7 @@ def test_encrypted_profile_roundtrip_and_startup_isolation(tmp_path):
     (data / "model.dpapi").write_bytes(b"unreadable")
     with pytest.raises(OSError):
         Settings.load(True, tmp_path)
-    assert Settings.load(False, tmp_path) == Settings(data_root=data)
+    assert Settings.load(False, tmp_path) == Settings(live=False, data_root=data)
 
 
 def test_credentials_stay_bound_to_the_saved_endpoint():
@@ -135,7 +139,7 @@ def test_all_model_routes_enforce_console_boundary(tmp_path):
     with _console(settings, _Desktop()) as client:
         for path, method in (("/api/model", "GET"), ("/api/model", "POST"), ("/api/model/test", "POST")):
             for headers, code in (
-                ({"X-AllRound": ""}, 403), ({"X-AllRound-Mode": "live"}, 409),
+                ({"X-AllRound": ""}, 403), ({"X-AllRound-Mode": "local"}, 409),
                 ({"Origin": "https://other.invalid"}, 403), ({"Host": "other.invalid"}, 403),
                 ({"Sec-Fetch-Site": "cross-site"}, 403),
             ):
@@ -146,22 +150,66 @@ def test_all_model_routes_enforce_console_boundary(tmp_path):
     assert not (tmp_path / "model.dpapi").exists()
 
 
-@_DPAPI
-def test_local_editor_persists_configuration_without_enabling_model(tmp_path):
+def test_first_save_starts_the_same_workstation_and_recovers_only_its_queue(tmp_path, monkeypatch):
+    settings = Settings(data_root=tmp_path)
+    assert settings.mode == "live" and settings.needs_setup
+    with closing(TaskStore(tmp_path / "local" / "tasks.sqlite3")) as old:
+        old.enqueue("旧版测试")
+    with closing(TaskStore(settings.data_dir / "tasks.sqlite3")) as queue:
+        queue.enqueue("等待模型的任务")
+    services = []
+    for service in (api.MailService, api.WeChatService, api.Scheduler):
+        start = Mock()
+        monkeypatch.setattr(service, "start", start)
+        services.append(start)
+    save = Mock()
+    monkeypatch.setattr(ModelConfig, "save", save)
     engine = _Desktop()
-    with _console(Settings.load(False, tmp_path), engine) as client:
+    with _console(settings, engine) as client:
+        status = client.get("/api/status").json()
+        assert status["needs_setup"] and not status["ready"] and not status["preview_available"]
+        assert status["queue"]["queued"] == 1
         before = client.get("/api/model")
-        assert before.json() == ModelConfig().public("local")
+        assert before.json() == ModelConfig().public("live")
         assert before.headers["cache-control"] == "no-store"
+        assert client.post("/api/tasks", json={"text": "检查运行环境"}).status_code == 503
+        assert client.post("/api/model", json=_form(model="")).status_code == 400
+        save.side_effect = OSError("private-file-data")
+        assert client.post("/api/model", json=_form()).status_code == 500
+        assert not engine.started.is_set() and not engine.changes
+        assert not any(start.called for start in services)
+        save.side_effect = None
         saved = client.post("/api/model", json=_form())
-        assert saved.json() == _PROFILE.public("local")
+        assert saved.json() == _PROFILE.public("live")
         assert _KEY not in saved.text and _KEY not in client.get("/api/model").text
         assert "token" not in saved.json()
+        assert engine.started.wait(2)
+        assert engine.changes == [_PROFILE]
+        for start in services:
+            start.assert_called_once()
         status = client.get("/api/status").json()
-        assert status["mode"] == "local" and not status["preview_available"] and not status["model"]
-        assert client.post("/api/tasks", json={"text": "普通模型任务"}).status_code == 422
-        assert not engine.changes and not engine.started.is_set()
-    assert Settings.load(True, tmp_path).token == _KEY
+        assert status["ready"] and not status["needs_setup"] and status["preview_available"]
+        assert status["active_task"]["text"] == "等待模型的任务"
+        assert client.post("/api/tasks", json={"text": "普通模型任务"}).status_code == 202
+    with closing(TaskStore(tmp_path / "local" / "tasks.sqlite3")) as old:
+        assert old.counts()["queued"] == 1
+
+
+@_DPAPI
+def test_first_configuration_persists_and_subsequent_saves_do_not_restart_services(tmp_path):
+    settings = Settings(data_root=tmp_path / "data")
+    engine = _Desktop()
+    with _console(settings, engine) as client:
+        assert client.post("/api/model", json=_form()).json()["configured"]
+        worker = client.app.state.worker
+        runner = worker._runner
+        assert runner and worker.ready
+        assert client.post("/api/model", json=_form(model="changed", token="")).is_success
+        assert worker._runner is runner and worker.ready
+        assert client.post("/api/tasks", json={"text": "普通模型任务"}).status_code == 202
+        assert engine.started.wait(2)
+    saved = Settings.load(root=tmp_path)
+    assert saved.model == "changed" and saved.token == _KEY and not saved.needs_setup
 
 
 @_DPAPI
@@ -243,3 +291,34 @@ def test_probe_uses_draft_without_changing_disk_queue_or_engine(tmp_path, monkey
         assert client.get("/api/tasks").json()["tasks"] == []
         assert client.get("/api/model").json() == _PROFILE.public("live" if live else "local")
     assert ModelConfig.load(tmp_path / "data") == _PROFILE
+
+
+@_DPAPI
+def test_switch_profiles_preserves_legacy_and_isolates_keys(tmp_path):
+    root = tmp_path / "data"
+    save_config(root / "model.dpapi", _form(), "model v1")
+    engine = _Desktop()
+    route = "/api/model?profiles=1"
+    with _console(Settings.load(True, tmp_path), engine) as client:
+        initial = client.get(route).json()
+        first = initial["active_id"]
+        assert initial["profiles"][0]["model"] == "vision"
+        draft = _form(profile_id="", model="another", token="", record_reasoning=False)
+        assert client.post(route, json=draft).status_code == 400
+        added = client.post(route, json=dict(draft, token="second-secret"))
+        assert _KEY not in added.text and "second-secret" not in added.text
+        second = added.json()["active_id"]
+        assert second != first and len(added.json()["profiles"]) == 2
+        assert Settings.load(True, tmp_path).token == "second-secret"
+        assert not engine.changes[-1].record_reasoning
+        remove = {"profile_id": second, "delete": True}
+        assert client.post(route, json=remove).status_code == 400
+        assert client.post(route, json=_form(profile_id=first, token="")).is_success
+        assert engine.changes[-1] == _PROFILE == ModelConfig.load(root)
+        assert client.post(route, json=remove).json() == initial
+        assert client.post(route, json=dict(draft, profile_id=second)).status_code == 409
+        assert len(engine.changes) == 2
+        assert client.post("/api/tasks", json={"text": "mock work"}).status_code == 202
+        assert engine.started.wait(2)
+        assert client.post(route, json=_form(profile_id="", model="blocked")).status_code == 409
+        assert client.get(route).json() == initial

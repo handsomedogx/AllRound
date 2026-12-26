@@ -20,8 +20,9 @@ _MEDIA = re.compile(r"data:[^,\s:]*;base64,[A-Za-z0-9+/=_-]+", re.I)
 class DetailReporter:
     """Explicit opt-in for consumers that store a separate private detail field."""
 
-    def __init__(self, callback):
+    def __init__(self, callback, *, screenshot=None):
         self.callback = callback
+        self.screenshot = screenshot
 
     def __call__(self, kind, message, *, detail=None):
         self.callback(kind, message, detail=detail)

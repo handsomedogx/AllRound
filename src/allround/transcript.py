@@ -1,11 +1,13 @@
 """Scrollable, read-only conversation timeline for the native Windows companion."""
 
+import base64
+import io
 from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import datetime
 from functools import partial
 
-from PIL import ImageTk
+from PIL import Image, ImageTk
 from windows import ui_theme as theme
 
 from .status import STATES, Target, local_time
@@ -20,6 +22,7 @@ _ICONS = {
     "interrupted": "warning",
 }
 _KINDS = {
+    "screenshot": ("截图", "action"),
     "model": ("模型", "action"),
     "observe": ("观察", "secondary"),
     "planning": ("计划", "secondary"),
@@ -51,6 +54,9 @@ class _Detail:
 def _detail_keys(task_id, event):
     if event.get("id") is None:
         return
+    if event.get("kind") == "screenshot":
+        yield task_id, event["id"], "screenshot"
+        return
     if event.get("has_detail") is True:
         yield task_id, event["id"], "detail"
     if event.get("kind") == "model" and event.get("has_reasoning") is True:
@@ -65,6 +71,7 @@ class _Row:
     top: int
     height: int = 0
     buttons: dict = field(default_factory=dict)
+    photos: list = field(default_factory=list)
     dirty: bool = False
 
     @property
@@ -309,7 +316,8 @@ class Transcript:
             del self._details[key]
             self._refresh_detail(task_id)
             return
-        self._expanded[task_id] = True
+        if field != "screenshot":
+            self._expanded[task_id] = True
         pending = self._details[key] = _Detail()
         self._refresh_detail(task_id)
 
@@ -323,7 +331,7 @@ class Transcript:
                 self._details[key] = _Detail(value)
             self._refresh_detail(task_id)
 
-        load = self.owner.load_detail if field == "detail" else self.owner.load_reasoning
+        load = self.owner.load_detail if field != "reasoning" else self.owner.load_reasoning
         load(task_id, event_id, loaded, partial(loaded, failed=True))
 
     def _button(self, row, x, y, label, command, *, kind="link", anchor="e", key=None):
@@ -386,6 +394,10 @@ class Transcript:
         y += sp(18)
         if task.get("events"):
             y = self._trace(row, left, right, y)
+            row.photos.clear()
+            for event in task["events"]:
+                if event["kind"] == "screenshot":
+                    y = self._screenshot(row, event, left, right, y)
         for key, color in (("result", "fg"), ("error", "rose")):
             if task.get(key):
                 text = self._text(
@@ -393,6 +405,24 @@ class Transcript:
                 )
                 y = c.bbox(text)[3] + sp(4)
         return y + sp(22)
+
+    def _screenshot(self, row, event, x, right, y):
+        key = (row.task["id"], event["id"], "screenshot")
+        if key not in self._details:
+            self._toggle_detail(key)
+        data = self._details[key].text
+        if data.startswith("data:image/jpeg;base64,"):
+            try:
+                with Image.open(io.BytesIO(base64.b64decode(data.split(",", 1)[1])), formats=["JPEG"]) as image:
+                    image.thumbnail((max(1, right - x), self.sp(480)))
+                    photo = ImageTk.PhotoImage(image, master=self.canvas)
+                row.photos.append(photo)
+                self.canvas.create_image(x, y, anchor="nw", image=photo, tags=row.tag)
+                return y + photo.height() + self.sp(10)
+            except (ValueError, OSError):
+                data = "截图读取失败"
+        self._text(row, x, y, data, 12, "secondary")
+        return y + self.sp(24)
 
     def _status(self, row, y, x, right):
         task, p, sp = row.task, self.owner.p, self.sp
@@ -440,7 +470,7 @@ class Transcript:
                 )
                 self._text(row, right, y, local_time(event.get("created_at")), 11, "muted", anchor="ne")
                 bottom = max(y + sp(17), c.bbox(text)[3]) + sp(9)
-                keys = list(_detail_keys(row.task["id"], event))
+                keys = [key for key in _detail_keys(row.task["id"], event) if key[2] != "screenshot"]
                 if keys:
                     bottom = self._event_details(row, keys, x + sp(59), right, bottom)
                 center = x + sp(5)

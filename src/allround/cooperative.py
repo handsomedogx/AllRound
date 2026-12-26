@@ -5,13 +5,16 @@ import ctypes
 
 from skydive_agent.types import ActionCommand, ActionResult
 
+from .action_feedback import InvalidCall, parse_call
 from .android import AndroidDevice
 from .notepad import NewNote
 from .operation import operation
 from .phone import (
     _INSTRUCTIONS,
     _LIMIT,
+    _MAX_RETRIES,
     PhoneError,
+    PhoneMemory,
     _decide,
     _device_call,
     _record_action,
@@ -88,7 +91,7 @@ class _Windows:
         self.note = None
         self.screen = False
 
-    async def decide(self, llm, state, step, emit):
+    async def decide(self, llm, state, step, emit, *, retry=False):
         frame = None
         if self.note is not None:
             state["新记事本正文（实际读回）"] = await _device_call(self.note.read)
@@ -100,7 +103,10 @@ class _Windows:
             state["新记事本"] = "尚未新建"
         state["主屏幕已显示"] = self.screen
         if self.screen:
-            self.window = _foreground()
+            window = _foreground()
+            if retry and window != self.window:
+                raise PhoneError("重试期间 Windows 前台窗口发生变化，已停止。")
+            self.window = window
             frame = await _device_call(self.capture, step)
             operation(
                 emit, "observe", "已读取 Windows 主屏幕",
@@ -118,10 +124,10 @@ class _Windows:
         if not self.restricted:
             instructions += "\n" + _SCREEN
         emit("planning", "模型正在核对 Windows 状态并选择下一步")
-        choice = await _decide(llm, state, frame.data_url() if frame else None, instructions)
+        raw = await _decide(llm, state, frame.data_url() if frame else None, instructions)
         if self.screen and _foreground() != self.window:
             raise PhoneError("模型决策期间 Windows 前台窗口发生变化，已停止。")
-        return choice
+        return raw
 
     async def act(self, choice, emit):
         action = choice["action"]
@@ -159,6 +165,22 @@ class _Windows:
             raise PhoneError("当前协同范围或记事本文档状态不允许此操作，已停止。")
 
 
+async def _select_action(current, windows, llm, state, step, emit):
+    for attempt in range(_MAX_RETRIES + 1):
+        if current is None:
+            emit("planning", "模型正在选择协同任务的起始设备")
+            raw = await _decide(llm, state, instructions=_FIRST)
+        else:
+            raw = await windows.decide(llm, state, step, emit, retry=attempt > 0)
+        try:
+            return parse_call(raw, state["当前设备"])
+        except InvalidCall as error:
+            if attempt == _MAX_RETRIES:
+                raise PhoneError("重试后仍无法获得有效的协同操作指令，本步未执行。") from None
+            state = error.retry_state(state, attempt + 1)
+            emit("planning", f"协同操作指令校验失败，正在纠正（重试 {attempt + 1}/{_MAX_RETRIES}）")
+
+
 async def run_cooperative(serial, text, history, llm, emit, capture, executor):
     restricted = text.startswith(_PREFIXES)
     device = await _device_call(AndroidDevice, serial)
@@ -168,7 +190,7 @@ async def run_cooperative(serial, text, history, llm, emit, capture, executor):
     windows = _Windows(restricted, capture, executor)
     current = None
     previous = []
-    correction = ""
+    memory = PhoneMemory(text)
     for step in range(1, _LIMIT + 1):
         state = {
             "本轮请求": text,
@@ -177,17 +199,12 @@ async def run_cooperative(serial, text, history, llm, emit, capture, executor):
             "已执行动作": previous,
             "仅限手机当前应用及新记事本": restricted,
         }
-        if correction:
-            state["上一步未执行"] = correction
-        if current is None:
-            emit("planning", "模型正在选择协同任务的起始设备")
-            choice = await _decide(llm, state, instructions=_FIRST)
-        elif current == "android":
+        if current == "android":
             choice, size, controls = await phone_step(
-                device, initial, llm, state, _MOBILE, emit, step=step,
+                device, initial, llm, state, _MOBILE, emit, step=step, memory=memory,
             )
         else:
-            choice = await windows.decide(llm, state, step, emit)
+            choice = await _select_action(current, windows, llm, state, step, emit)
 
         action = choice["action"]
         if action == "stop":
@@ -195,39 +212,28 @@ async def run_cooperative(serial, text, history, llm, emit, capture, executor):
         if action == "switch":
             target = choice.get("device")
             data = choice.get("handoff", "")
-            if not isinstance(target, str) or target not in _DEVICES or target == current:
-                operation(
-                    emit, "warning", "忽略无效或重复的切换请求",
-                    {"action": "switch", "device": target if isinstance(target, str) else None},
-                    {"switched": False, "current": current},
-                )
-                if correction:
-                    raise PhoneError("模型连续选择了无效或重复的目标设备，已停止。")
-                correction = f"切换请求无效。当前已在 {current or '待选设备状态'}，请根据当前状态选择操作。"
-                continue
-            if not isinstance(data, str) or len(data) > 4000:
-                raise PhoneError("跨设备传递的数据无效，已停止。")
             summary = (
                 "模型选择起始设备 · " + _DEVICES[target] if current is None
                 else f"模型切换设备 · {_DEVICES[current]} → {_DEVICES[target]}"
             )
             sent = {"action": "switch", "device": target, "handoff": data}
             current = target
+            memory.frame = None
             windows.screen = False
-            correction = ""
             previous.append(sent)
             operation(emit, "success", summary, sent, {"current": current})
             continue
         if current is None or choice.get("device", current) != current:
             raise PhoneError("模型未先切换到对应设备，已停止。")
-        correction = ""
         if action == "done":
             answer = choice.get("answer")
             if not isinstance(answer, str) or not answer.strip():
                 raise PhoneError("模型未返回有效的协同任务结果。")
             emit("reply", "已收到模型的协同任务结果")
             return answer.strip()
-        if action == "wait":
+        if current == "android" and action == "screenshot":
+            memory.send_screenshot(emit)
+        elif action == "wait":
             await _wait(emit, current)
         elif current == "android":
             await phone_action(device, choice, size, controls, restricted, emit)

@@ -105,12 +105,15 @@
       <button class="settings-button" id="settings-open" aria-label="工作站设置" title="工作站设置" aria-haspopup="dialog" disabled>
         <svg class="icon"><use href="#monitor"/></svg><span>工作站设置</span>
       </button>
+    <button id="mirror-toggle" hidden>手机投屏</button>
     </header>
     <div id="warning" class="notice" role="alert" hidden></div>
     <div id="active" hidden>
       <a id="active-link"></a><button class="stop" id="stop-active">停止任务</button>
     </div>
 
+    <div id="work-area">
+    <div id="chat-area">
     <div id="view" tabindex="0" aria-label="对话与执行记录">
       <div id="thread" class="center">
         <button id="earlier" class="text-button" hidden>加载更早的对话</button>
@@ -160,7 +163,40 @@
       </form>
       <div id="hint"></div>
     </div>
+    </div>
+    <section id="mirror" hidden aria-label="手机投屏">
+      <div class="mirror-row"><strong>手机投屏</strong><button class="text-button" id="mirror-manage">设备管理</button></div>
+      <div class="mirror-row">
+        <select id="mirror-serial" aria-label="投屏手机"><option value="">正在读取设备…</option></select>
+        <button id="mirror-refresh" class="text-button">刷新</button>
+      </div>
+      <div id="mirror-screen">
+        <canvas id="mirror-image" hidden aria-label="实时手机画面，可点击或拖动"></canvas>
+        <div id="mirror-empty">
+          <svg width="40" height="60" viewBox="0 0 40 60" fill="none" stroke="currentColor" stroke-width="2"><rect x="4" y="1" width="32" height="58" rx="7"/><path d="M16 6h8M15 53h10"/></svg>
+          <div id="mirror-note">仅在本机显示</div>
+        </div>
+      </div>
+      <div class="mirror-row"><button id="mirror-play" class="primary">开始投屏</button><button id="mirror-power" aria-haspopup="dialog" aria-controls="power-confirm" disabled>开启关屏值守</button></div>
+      <div id="mirror-state" role="status"></div>
+    </section>
+    </div>
   </main>
+
+  <dialog id="power-confirm" aria-labelledby="power-title" aria-describedby="power-device power-steps power-note">
+    <h2 id="power-title">开启关屏值守？</h2>
+    <p id="power-device"></p>
+    <ol id="power-steps">
+      <li>检查手机是否已解锁、已接电，记录当前充电常亮设置。</li>
+      <li>用 scrcpy 关闭实体屏幕，临时开启充电保活。<strong>手机仍处于解锁状态，可以继续投屏和操作。</strong></li>
+      <li>读取一张截图检查画面是否全黑，截图仅在本机内存处理。验证失败时尝试恢复原设置。</li>
+    </ol>
+    <p id="power-note">关闭网页后仍会值守。点击「结束关屏值守」或正常退出工作站时，会尝试恢复屏幕和充电常亮设置。</p>
+    <div class="power-actions">
+      <button id="power-cancel" autofocus>取消</button>
+      <button class="primary" id="power-accept">确认开启</button>
+    </div>
+  </dialog>
 
   <dialog id="schedules-dialog" aria-labelledby="schedules-title">
     <div class="dialog-top">

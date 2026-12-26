@@ -140,3 +140,27 @@ def test_cooperative_requires_live_bound_route(tmp_path):
         service = engine.WindowsEngine(live=live, data_dir=tmp_path)
         with pytest.raises(RuntimeError):
             asyncio.run(service.run("打开计算器", target="cooperative", serial=serial))
+
+
+def test_windows_retry_receives_original_call_and_field_errors(setup, monkeypatch):
+    monkeypatch.setattr(coop, "_foreground", Mock(return_value=5))
+    screen = Mock()
+    screen.return_value.data_url.return_value = "image"
+    invalid = {"action": "scroll", "x": 10, "dy": 0}
+    model = Model(WINDOWS, {"action": "screen"}, invalid, DONE)
+    run(model, screen=screen, executor=Mock())
+    error = model.states[-1]["上一步未执行"]
+    assert error["原始指令"] == json.dumps(invalid)
+    assert len(error["校验错误"]) == 2
+    assert "字段 y" in error["校验错误"][0] and "scroll.dy" in error["校验错误"][1]
+    assert screen.call_count == 2
+
+
+def test_windows_retry_rechecks_focus_before_capture(setup, monkeypatch):
+    monkeypatch.setattr(coop, "_foreground", Mock(side_effect=[5, 5, 6]))
+    screen = Mock()
+    screen.return_value.data_url.return_value = "image"
+    model = Model(WINDOWS, {"action": "screen"}, {"action": "click"}, DONE)
+    with pytest.raises(phone.PhoneError, match="前台窗口"):
+        run(model, screen=screen, executor=Mock())
+    assert screen.call_count == 1

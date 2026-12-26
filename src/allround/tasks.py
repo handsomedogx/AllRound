@@ -43,7 +43,7 @@ def _public_event(row: sqlite3.Row) -> dict:
     available = event.pop("has_reasoning")
     if event["kind"] == "model":
         event["has_reasoning"] = bool(available)
-    if event.pop("has_detail"):
+    if event.pop("has_detail") and event["kind"] != "screenshot":
         event["has_detail"] = True
     return event
 
@@ -625,6 +625,8 @@ class TaskStore:
                 protected = crypt(detail.encode(), "detail v1 " + task_id)
             except (OSError, UnicodeError):
                 logging.getLogger(__name__).warning("Could not protect event detail, retaining summary only")
+        if kind == "screenshot" and not protected:
+            return False
         with self._lock:
             row = self._db.execute(
                 """INSERT INTO task_events (task_id, kind, message, reasoning, created_at, detail)
@@ -633,12 +635,13 @@ class TaskStore:
             )
             return row.rowcount == 1
 
-    def detail(self, task_id: str, event_id: int) -> str | None:
+    def detail(self, task_id: str, event_id: int, *, screenshot_only=False) -> str | None:
         if not 0 < event_id <= 2**63 - 1:
             return None
         with self._lock:
             row = self._db.execute(
-                "SELECT detail FROM task_events WHERE task_id=? AND id=?", (task_id, event_id)
+                "SELECT detail FROM task_events WHERE task_id=? AND id=? AND (?=0 OR kind='screenshot')",
+                (task_id, event_id, int(screenshot_only)),
             ).fetchone()
         if row and row["detail"]:
             return crypt(row["detail"], "detail v1 " + task_id, decrypt=True).decode()

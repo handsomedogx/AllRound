@@ -557,7 +557,8 @@ class WindowsEngine:
     async def _connected(self, text, history, progress, serial, target):
         config = AppConfig().llm
         self._configure_llm(config)
-        config.action_max_tokens = 1536
+        # Reasoning and the final action JSON share the provider's output budget.
+        config.action_max_tokens = 4096
         async with model_for_task(
             config,
             progress.on_model_call,
@@ -566,7 +567,9 @@ class WindowsEngine:
             require_client=True,
         ) as llm:
             try:
-                args = (serial, text, _history_summary(history, self._token), llm, DetailReporter(progress.emit))
+                save = progress.report.screenshot if isinstance(progress.report, DetailReporter) else None
+                reporter = DetailReporter(progress.emit, screenshot=save)
+                args = (serial, text, _history_summary(history, self._token), llm, reporter)
                 if target == "cooperative":
                     answer = await run_cooperative(*args, _desktop_frame, _DesktopExecutor)
                 else:

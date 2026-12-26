@@ -7,6 +7,7 @@ const labels = {
   failed: "失败", cancelled: "已取消", interrupted: "已中断",
 };
 const kinds = {
+  screenshot: "截图",
   observe: "观察", planning: "计划", action: "操作", success: "完成",
   verify: "复核", reply: "回复", warning: "提示", model: "模型",
 };
@@ -369,6 +370,37 @@ function trace(task, latest) {
   return box;
 }
 
+function phoneScreenshot(taskId, eventId) {
+  const id = "screenshot-" + taskId + "-" + eventId;
+  const existing = document.getElementById(id);
+  if (existing) return existing;
+  const button = el("button", "chat-screenshot", "正在读取手机截图…");
+  button.id = id;
+  button.type = "button";
+  button.setAttribute("aria-label", "放大或缩小手机截图");
+  async function load() {
+    button.disabled = true;
+    try {
+      const path = "/api/tasks/" + encodeURIComponent(taskId) + "/events/" + eventId + "/screenshot";
+      const {screenshot} = await consoleRequest(path, mode, null, AbortSignal.timeout(15000));
+      if (!screenshot?.startsWith("data:image/jpeg;base64,")) throw Error();
+      const image = el("img");
+      image.alt = "手机截图";
+      image.onload = () => { if (follow && button.isConnected) bottom(); };
+      image.src = screenshot;
+      button.replaceChildren(image);
+      button.onclick = () => button.classList.toggle("large");
+    } catch {
+      button.textContent = "截图读取失败，点击重试";
+      button.onclick = load;
+    } finally {
+      button.disabled = false;
+    }
+  }
+  load();
+  return button;
+}
+
 function turn(task, latest) {
   const row = el("article");
   row.dataset.id = task.id;
@@ -390,6 +422,9 @@ function turn(task, latest) {
   }
   const answer = el("div", "answer");
   if (task.events?.length) answer.append(trace(task, latest));
+  for (const event of task.events || []) {
+    if (event.kind === "screenshot") answer.append(phoneScreenshot(task.id, event.id));
+  }
   if (task.result) answer.append(el("p", "", task.result));
   if (task.error) answer.append(el("p", "error", task.error));
   row.append(profile, answer);
@@ -406,8 +441,243 @@ function bottom() {
   scrolled();
 }
 
+let mirror = null;
+let mirrorDevicesLoaded = false;
+const mirrorMenu = $("mirror-serial");
+function selectMirror(serial) {
+  if (serial && !Array.from(mirrorMenu.options).some(option => option.value === serial)) {
+    const option = el("option", "", serial);
+    option.value = serial;
+    mirrorMenu.append(option);
+  }
+  mirrorMenu.value = serial;
+  mirrorMenu.title = serial;
+  if (mirror?.serial === serial) return;
+  if (powerConfirm.open) powerConfirm.close();
+  if (mirror) stopStream(mirror);
+  clearTimeout(mirror?.timer);
+  mirror = serial ? {serial, playing: false, running: false, version: 0} : null;
+  resetMirror(serial ? "仅在本机显示" : "请先选择投屏手机");
+  $("mirror-play").disabled = !serial;
+  if (mirror) pollMirror(mirror, "status");
+}
+function updateMirrorDevices(data) {
+  if (mode !== "live") return;
+  const phones = phoneOptions(data, mirrorMenu, true);
+  const preferred = phones.find(phone => phone.serial === data.default_serial);
+  const fallback = preferred || (phones.length === 1 && !data.default_serial ? phones[0] : null);
+  selectMirror(destination()?.serial || mirror?.serial || fallback?.serial || "");
+  if (!mirror) $("mirror-note").textContent = data.error ||
+    (phones.length ? "请先选择投屏手机" : "未发现在线手机，请在设备管理中连接");
+}
+async function refreshMirrorDevices() {
+  if (mode !== "live" || $("mirror-refresh").disabled) return;
+  $("mirror-refresh").disabled = true;
+  try {
+    updateMirrorDevices(await workRequest("/api/phones", mode, null, AbortSignal.timeout(15000)));
+  } catch (error) {
+    if (!mirror) selectMirror("");
+    $("mirror-state").textContent = error.message;
+  } finally {
+    $("mirror-refresh").disabled = false;
+  }
+}
+mirrorMenu.onchange = () => selectMirror(mirrorMenu.value);
+$("mirror-refresh").onclick = refreshMirrorDevices;
+function renderMirror(serial) {
+  if (mode !== "live" || !ready) return;
+  $("mirror").hidden = $("mirror-toggle").hidden = false;
+  mirrorMenu.disabled = !!serial;
+  if (serial && serial !== mirror?.serial) selectMirror(serial);
+  if (!mirrorDevicesLoaded) {
+    mirrorDevicesLoaded = true;
+    if (!mirror) selectMirror("");
+    refreshMirrorDevices();
+  }
+}
+function resetMirror(note = "仅在本机显示") {
+  $("mirror-image").hidden = true;
+  $("mirror-image").width = 0;
+  $("mirror-empty").hidden = false;
+  $("mirror-note").textContent = note;
+  $("mirror-play").textContent = "开始投屏";
+  $("mirror-state").textContent = "";
+  $("mirror-play").disabled = false;
+  $("mirror-power").disabled = true;
+  $("mirror-power").textContent = "开启关屏值守";
+}
+async function pollMirror(session, action) {
+  clearTimeout(session.timer);
+  const version = ++session.version;
+  const active = () => session === mirror && version === session.version;
+  const changing = action === "start" || action === "stop";
+  if (changing) {
+    $("mirror-power").disabled = $("mirror-play").disabled = true;
+    $("mirror-state").textContent = action === "start" ? "正在关屏并验证保活…" : "正在恢复屏幕设置…";
+  }
+  try {
+    const data = await workRequest("/api/phone-panel", mode, {serial: session.serial, action},
+      AbortSignal.timeout(changing ? 45000 : 20000));
+    if (!active()) return;
+    session.running = data.running;
+    if (session.running && powerConfirm.open) powerConfirm.close();
+    mirrorStatus(session);
+  } catch (error) {
+    if (!active()) return;
+    $("mirror-state").textContent = error.message;
+  }
+  if (!active()) return;
+  $("mirror-play").disabled = $("mirror-power").disabled = false;
+  $("mirror-power").textContent = session.running ? "结束关屏值守" : "开启关屏值守";
+  session.timer = setTimeout(() => {
+    if (active()) pollMirror(session, "status");
+  }, 6000);
+}
+const screenCanvas = $("mirror-image");
+function mirrorStatus(session) {
+  $("mirror-state").textContent = (session.running ? "关屏值守中" : "值守已关闭") +
+    (session.playing ? " · 左键点击或拖动" : " · 本机投屏");
+}
+function stopStream(session, note = "投屏已停止") {
+  const socket = session.socket;
+  session.playing = false;
+  session.pointer = session.socket = null;
+  clearTimeout(session.timeout);
+  socket?.close();
+  if (session.decoder && session.decoder.state !== "closed") session.decoder.close();
+  session.decoder = null;
+  screenCanvas.hidden = true;
+  screenCanvas.width = 0;
+  $("mirror-empty").hidden = false;
+  $("mirror-note").textContent = note;
+  $("mirror-play").textContent = "开始投屏";
+  mirrorStatus(session);
+}
+function startStream(session) {
+  if (!window.VideoDecoder) return stopStream(session, "请使用支持 WebCodecs 的新版 Edge 或 Chrome。");
+  const socket = session.socket = new WebSocket("ws://" + location.host + "/api/mirror");
+  const active = () => mirror === session && session.socket === socket;
+  const fail = message => { if (active()) stopStream(session, message); };
+  session.playing = true;
+  mirrorStatus(session);
+  $("mirror-play").textContent = "停止投屏";
+  $("mirror-note").textContent = "正在连接 scrcpy…";
+  session.timeout = setTimeout(() => fail("等待画面超时，请重新投屏。"), 20000);
+  socket.binaryType = "arraybuffer";
+  socket.onopen = () => { if (active()) socket.send(JSON.stringify(session.serial)); };
+  socket.onclose = () => fail("投屏已断开，请检查连接后重试。");
+  socket.onmessage = event => {
+    if (!active()) return;
+    if (typeof event.data === "string") {
+      const meta = JSON.parse(event.data);
+      if (meta.error) return fail(meta.error);
+      if (meta.notice) { $("mirror-state").textContent = meta.notice; return; }
+      session.pointer = null;
+      if (session.decoder && session.decoder.state !== "closed") session.decoder.close();
+      screenCanvas.hidden = true;
+      [screenCanvas.width, screenCanvas.height] = meta.size;
+      const decoder = session.decoder = new VideoDecoder({
+        output(frame) {
+          try {
+            if (!active() || session.decoder !== decoder) return;
+            clearTimeout(session.timeout);
+            screenCanvas.getContext("2d").drawImage(frame, 0, 0, screenCanvas.width, screenCanvas.height);
+            screenCanvas.hidden = false;
+            $("mirror-empty").hidden = true;
+          } finally { frame.close(); }
+        },
+        error: () => fail("H.264 解码失败，请检查浏览器的视频支持。")
+      });
+      decoder.configure({codec: "avc1.42E01F", optimizeForLatency: true});
+      return;
+    }
+    const bytes = new Uint8Array(event.data);
+    session.decoder.decode(new EncodedVideoChunk({
+      timestamp: Math.round(performance.now() * 1000), type: bytes[0] ? "key" : "delta", data: bytes.subarray(1)
+    }));
+  };
+}
+function mirrorPointer(event, action) {
+  const session = mirror;
+  if (!session?.playing || screenCanvas.hidden || session.socket.readyState !== 1) return;
+  if (action === 0 ? event.button !== 0 || session.pointer != null : event.pointerId !== session.pointer) return;
+  const rect = screenCanvas.getBoundingClientRect();
+  const {width: w, height: h} = screenCanvas;
+  const scale = Math.min(rect.width / w, rect.height / h);
+  if (!scale) return;
+  const x = Math.floor((event.clientX - rect.left - rect.width / 2) / scale + w / 2);
+  const y = Math.floor((event.clientY - rect.top - rect.height / 2) / scale + h / 2);
+  if (!action) {
+    if (x < 0 || x >= w || y < 0 || y >= h) return;
+    session.pointer = event.pointerId;
+    screenCanvas.setPointerCapture(event.pointerId);
+  }
+  event.preventDefault();
+  if (action === 1 || action === 3) session.pointer = null;
+  session.socket.send(JSON.stringify([action, Math.max(0, Math.min(x, w-1)), Math.max(0, Math.min(y, h-1)), w, h]));
+}
+screenCanvas.onpointerdown = event => mirrorPointer(event, 0);
+screenCanvas.onpointermove = event => mirrorPointer(event, 2);
+screenCanvas.onpointerup = event => mirrorPointer(event, 1);
+screenCanvas.onpointercancel = screenCanvas.onlostpointercapture = event => mirrorPointer(event, 3);
+$("mirror-manage").onclick = () => $("new-manage").click();
+$("mirror-play").onclick = () => mirror.playing ? stopStream(mirror) : startStream(mirror);
+const powerConfirm = $("power-confirm");
+const powerButton = $("mirror-power");
+function positionPowerConfirm() {
+  if (!powerConfirm.open) return;
+  const rect = powerButton.getBoundingClientRect();
+  if (!rect.width || rect.bottom < 0 || rect.top > innerHeight) return powerConfirm.close();
+  const above = rect.top - 18, below = innerHeight - rect.bottom - 18;
+  powerConfirm.style.maxHeight = Math.max(above, below) + "px";
+  powerConfirm.style.left = Math.max(8, rect.right - powerConfirm.offsetWidth) + "px";
+  powerConfirm.style.top = (above >= below ? rect.top - 10 - powerConfirm.offsetHeight : rect.bottom + 10) + "px";
+}
+powerButton.onclick = () => {
+  if (!mirror) return;
+  if (mirror.running) return pollMirror(mirror, "stop");
+  const target = mirror;
+  $("power-device").textContent = mirrorMenu.selectedOptions[0]?.textContent || target.serial;
+  $("power-accept").onclick = () => {
+    if (!powerConfirm.open) return;
+    powerConfirm.close();
+    if (mirror === target && !target.running && ready) pollMirror(target, "start");
+  };
+  powerConfirm.showModal();
+  powerConfirm.scrollTop = 0;
+  positionPowerConfirm();
+};
+$("power-cancel").onclick = () => powerConfirm.close();
+powerConfirm.onclick = event => {
+  if (event.target !== powerConfirm) return;
+  const bounds = powerConfirm.getBoundingClientRect();
+  if (event.clientX < bounds.left || event.clientX > bounds.right ||
+      event.clientY < bounds.top || event.clientY > bounds.bottom) powerConfirm.close();
+};
+window.addEventListener("resize", positionPowerConfirm);
+$("mirror").addEventListener("scroll", positionPowerConfirm);
+function cancelMirrorGesture() {
+  if (mirror?.pointer == null) return;
+  const pointer = mirror.pointer;
+  mirror.pointer = null;
+  if (mirror.socket?.readyState === 1) {
+    mirror.socket.send(JSON.stringify([3, 0, 0, screenCanvas.width, screenCanvas.height]));
+  }
+  if (screenCanvas.hasPointerCapture(pointer)) screenCanvas.releasePointerCapture(pointer);
+}
+$("mirror-toggle").onclick = () => {
+  const expanded = $("mirror").classList.toggle("expanded");
+  $("mirror-toggle").textContent = expanded ? "返回对话" : "手机投屏";
+  if (!expanded) cancelMirrorGesture();
+};
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden && powerConfirm.open) powerConfirm.close();
+  if (document.hidden) cancelMirrorGesture();
+});
+window.addEventListener("pagehide", () => { if (mirror) stopStream(mirror); });
 function renderDestination() {
   const route = destination();
+  renderMirror(route?.serial);
   const live = mode === "live";
   $("archive-hint").hidden = !current || !threadArchived || missing;
   $("new-route").hidden = !!current || !live;

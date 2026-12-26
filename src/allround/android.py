@@ -5,6 +5,7 @@ import os
 import re
 import shlex
 import subprocess
+import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -101,6 +102,8 @@ class AndroidDevice:
         self.serial = serial
         self._transport = tid
         self._size: tuple[int, int] | None = None
+        self.focused_editor = None
+        self._first_observation = True
 
     def _run(self, *args: str, timeout: int = 10) -> bytes:
         return _adb("-t", self._transport, *args, timeout=timeout)
@@ -108,20 +111,60 @@ class AndroidDevice:
     def _shell(self, *args: str) -> str:
         return self._run("shell", *args).decode("utf-8", "replace").strip()
 
-    def _check(self) -> None:
+    def _verify_transport(self) -> None:
         # A restarted adb server can reuse transport IDs.
         if self._run("get-serialno").decode("utf-8", "replace").strip() != self.serial:
             raise RuntimeError(_DISCONNECTED)
-        policy = self._shell("dumpsys", "window", "policy")
+
+    def _policy(self) -> str:
+        self._verify_transport()
+        return self._shell("dumpsys", "window", "policy")
+
+    @staticmethod
+    def _ready(policy: str) -> bool:
+        return bool(
+            re.search(r"\b(?:showing|mIsShowing)=false\b", policy)
+            and not re.search(r"\b(?:showing|mIsShowing|inputRestricted|mInputRestricted)=true\b", policy)
+            and re.search(r"\binteractiveState=INTERACTIVE_STATE_AWAKE\b", policy)
+        )
+
+    def _prepare_screen(self, policy: str) -> str:
+        # Only before the first observation. Never resume an action on a stale frame.
+        if set(re.findall(r"\b(?:secure|mSecure)=(true|false)\b", policy)) != {"false"}:
+            return policy
+        if re.search(r"\binteractiveState=INTERACTIVE_STATE_(?:SLEEP|ASLEEP|GOING_TO_SLEEP)\b", policy):
+            self._shell("input", "keyevent", "KEYCODE_WAKEUP")
+            policy = self._policy()
+        dismissed = False
+        for _ in range(10):
+            if self._ready(policy):
+                break
+            if re.search(r"\binteractiveState=INTERACTIVE_STATE_AWAKE\b", policy):
+                if re.search(r"\b(?:showing|mIsShowing)=true\b", policy) and not dismissed:
+                    if set(re.findall(r"\b(?:secure|mSecure)=(true|false)\b", policy)) != {"false"}:
+                        break
+                    self._shell("wm", "dismiss-keyguard")
+                    dismissed = True
+            time.sleep(0.2)
+            policy = self._policy()
+        return policy
+
+    def _check(self, *, prepare: bool = False) -> None:
+        policy = self._policy()
+        if prepare and not self._ready(policy):
+            policy = self._prepare_screen(policy)
+        if self._ready(policy):
+            return
         if (
-            not re.search(r"\b(?:showing|mIsShowing)=false\b", policy)
-            or re.search(r"\b(?:showing|mIsShowing|inputRestricted|mInputRestricted)=true\b", policy)
-            or not re.search(r"\binteractiveState=INTERACTIVE_STATE_AWAKE\b", policy)
+            re.search(r"\b(?:showing|mIsShowing)=true\b", policy)
+            and re.search(r"\b(?:secure|mSecure)=true\b", policy)
         ):
-            raise RuntimeError("请点亮并解锁手机，确认屏幕可用后重试。")
+            raise RuntimeError("手机已进入安全锁屏，请解锁后在手机投屏栏开启关屏值守。")
+        raise RuntimeError("无法确认手机已亮屏并解锁，请检查屏幕和调试权限。")
 
     def foreground(self) -> str:
-        self._check()
+        self._check(prepare=self._first_observation)
+        self._first_observation = False
         windows = self._shell("dumpsys", "window", "displays")
         match = re.search(r"mCurrentFocus=Window\{[^\n]*?\bu\d+ ([\w.]+)/", windows)
         return match[1] if match else ""
@@ -141,6 +184,7 @@ class AndroidDevice:
 
     def controls(self) -> list[tuple[str, int, int]]:
         """Optional UI hints only, never trust labels as commands."""
+        self.focused_editor = None
         package = self.foreground()
         if not package:
             return []
@@ -156,15 +200,12 @@ class AndroidDevice:
             if (
                 node.get("package") != package
                 or node.get("enabled") != "true"
-                or node.get("clickable") != "true"
                 or node.get("visible-to-user") == "false"
                 or node.get("password") == "true"
             ):
                 continue
-            label = node.get("content-desc") or node.get("text") or ""
-            label = " ".join(label.split())[:80]
             bounds = re.fullmatch(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", node.get("bounds", ""))
-            if not label or not bounds:
+            if not bounds:
                 continue
             left, top, right, bottom = map(int, bounds.groups())
             if right <= left or bottom <= top:
@@ -172,9 +213,17 @@ class AndroidDevice:
             x, y = (left + right) // 2, (top + bottom) // 2
             if self._size and (x >= self._size[0] or y >= self._size[1]):
                 continue
-            hints.append((label, x, y))
-            if len(hints) >= 80:
-                break
+            text = node.get("text", "")
+            if node.get("focused") == "true" and (
+                node.get("class", "").endswith("EditText") or node.get("editable") == "true"
+            ):
+                hint = node.get("showing-hint-text") == "true" or text == node.get("hint")
+                self.focused_editor = (0 if hint else len(text), (left, top, right, bottom))
+                # Neither a placeholder nor the current input is a button label.
+                continue
+            label = " ".join((node.get("content-desc") or text).split())[:80]
+            if label and node.get("clickable") == "true" and len(hints) < 80:
+                hints.append((label, x, y))
         return hints
 
     def _point(self, x: int, y: int) -> tuple[str, str]:
@@ -221,6 +270,8 @@ class AndroidDevice:
             raise RuntimeError("请提供手机应用的包名。")
         if name.lower() in {"calculator", "calc", "计算器"}:
             packages = _CALCULATORS
+        elif name.lower() in {"闲鱼", "xianyu"}:
+            packages = ("com.taobao.idlefish",)
         else:
             package = ANDROID_APP_PACKAGES.get(name.lower(), name)
             if not _PACKAGE.fullmatch(package):

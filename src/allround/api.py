@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import subprocess
 import re
 import time
 from collections.abc import Callable
@@ -13,10 +14,12 @@ from starlette.applications import Starlette
 from starlette.middleware import Middleware
 from starlette.requests import Request
 from starlette.responses import FileResponse, JSONResponse, Response, StreamingResponse
-from starlette.routing import Route
+from starlette.routing import Route, WebSocketRoute
 
 from . import __version__
 from .config import HOST, PORT, ModelConfig, Settings
+from .mirror import serve_mirror
+from .phone_power import PhonePanel
 from .engine import LOCAL_TASKS, SAFE_APPS, WindowsEngine, test_model_connection
 from .mail_imap import MailError
 from .mail_service import MailService
@@ -140,6 +143,8 @@ def create_app(
             preview_enabled=settings.live and settings.record_reasoning, desktop_only=not settings.live,
         )
         app.state.worker = worker
+        app.state.phone_panel = PhonePanel()
+        app.state.mirrors = set()
         scheduler = app.state.scheduler = Scheduler(worker, live=settings.live)
         app.state.started = time.monotonic()
         mail = app.state.mail = MailService(settings, worker)
@@ -158,6 +163,7 @@ def create_app(
                     await wechat.close()
                 await mail.close()
                 await worker.close()
+                await asyncio.to_thread(app.state.phone_panel.close)
             finally:
                 store.close()
 
@@ -354,6 +360,34 @@ def create_app(
         return JSONResponse({
             "mode": settings.mode, "bar_enabled": bar.bar_enabled, "preview_enabled": preview.preview_enabled,
         })
+
+    async def mirror(ws):
+        host = ws.headers.get("host")
+        if (
+            not settings.live or not ws.app.state.worker.ready or "allround.remote" in ws.scope
+            or host not in ALLOWED_HOSTS or ws.headers.get("origin") != f"http://{host}"
+            or any(k in ws.headers for k in ("forwarded", "x-forwarded-for", "x-forwarded-proto", "cf-connecting-ip"))
+        ):
+            await ws.close(code=1008)
+            return
+        await serve_mirror(ws, ws.app.state.mirrors)
+
+    async def phone_panel(request: Request):
+        if "allround.remote" in request.scope or not settings.live:
+            return problem("手机投屏仅供本机实机控制台使用。", 403)
+        data = request.state.payload
+        worker = request.app.state.worker
+        if not worker.ready or (worker.busy and data.get("action") in ("start", "stop")):
+            return problem("请在工作站空闲时切换值守。", 409)
+        try:
+            result = await asyncio.to_thread(
+                request.app.state.phone_panel.handle, data.get("serial"), data.get("action"),
+            )
+        except RuntimeError as exc:
+            return problem(str(exc), 409)
+        except (OSError, subprocess.TimeoutExpired):
+            return problem("投屏服务异常，请检查 scrcpy 和手机连接。", 503)
+        return JSONResponse({**result, "mode": settings.mode})
 
     async def phones(request: Request):
         if error := console_error(request, settings.mode):
@@ -568,6 +602,11 @@ def create_app(
             store = request.app.state.worker.store
             field = "detail" if request.url.path.endswith("/detail") else "reasoning"
             try:
+                if request.url.path.endswith("/screenshot"):
+                    image = store.detail(task_id, int(raw), screenshot_only=True)
+                    if image and image.startswith("data:image/jpeg;base64,"):
+                        return JSONResponse({"screenshot": image})
+                    return problem("未找到手机截图。", 404)
                 reader = store.detail if field == "detail" else store.reasoning
                 value = reader(task_id, int(raw))
             except (OSError, UnicodeError):
@@ -605,6 +644,8 @@ def create_app(
             Route("/api/schedules", schedules, methods=["GET", "POST"]),
             Route("/api/workstation", workstation, methods=["GET", "POST"]),
             Route("/api/phones", phones, methods=["GET", "POST"]),
+            Route("/api/phone-panel", phone_panel, methods=["POST"]),
+            WebSocketRoute("/api/mirror", mirror),
             Route("/api/devices", devices),
             Route("/api/companion/stream", companion_stream),
             Route("/api/conversations", conversations),
@@ -617,6 +658,7 @@ def create_app(
             Route("/api/tasks/{task_id}", task_action),
             Route("/api/tasks/{task_id}/events/{event_id}/reasoning", event_detail),
             Route("/api/tasks/{task_id}/events/{event_id}/detail", event_detail),
+            Route("/api/tasks/{task_id}/events/{event_id}/screenshot", event_detail),
             Route("/api/tasks/{task_id}/cancel", task_action, methods=["POST"]),
             Route("/api/tasks/{task_id}/retry", task_action, methods=["POST"]),
             Route("/api/shutdown", stop, methods=["POST"]),

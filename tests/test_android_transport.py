@@ -144,6 +144,22 @@ def test_rotated_display_stops_tap(transport):
     assert not transport.sent
 
 
+def test_xianyu_launches_only_resolved_activity(transport, monkeypatch):
+    activity = "com.taobao.idlefish/.MainActivity"
+    transport.replies[("shell", "am", "start", "-W", "-n", activity)] = b"Status: ok"
+    original = transport.device._shell
+
+    def shell(*args):
+        if args[:3] == ("cmd", "package", "resolve-activity"):
+            assert args[-1] == "com.taobao.idlefish"
+            return activity
+        return original(*args)
+
+    monkeypatch.setattr(transport.device, "_shell", shell)
+    transport.device.open_app("闲鱼")
+    assert transport.sent == [("start", "-W", "-n", activity)]
+
+
 def test_app_aliases_use_validated_packages(transport, monkeypatch):
     monkeypatch.setitem(android.ANDROID_APP_PACKAGES, "alias", CALC)
     monkeypatch.setitem(android.ANDROID_APP_PACKAGES, "unsafe", "com.example; echo bad")
@@ -192,3 +208,48 @@ def test_local_sdk_fallback(monkeypatch, tmp_path):
     exe.parent.mkdir(parents=True)
     exe.touch()
     assert android._executable() == str(exe)
+
+
+def test_first_observation_wakes_nonsecure_phone_only(transport, monkeypatch):
+    d = transport.device
+    key = ("shell", "dumpsys", "window", "policy")
+    transport.replies[key] = POLICY.replace(b"AWAKE", b"SLEEP") + b"\nsecure=false"
+    shell = d._shell
+
+    def wake(*args):
+        if args == ("input", "keyevent", "KEYCODE_WAKEUP"):
+            transport.replies[key] = POLICY
+        return shell(*args)
+
+    monkeypatch.setattr(d, "_shell", wake)
+    assert d.foreground() == CALC
+    transport.replies[key] = POLICY.replace(b"AWAKE", b"SLEEP") + b"\nsecure=false"
+    with pytest.raises(RuntimeError, match="解锁"):
+        d.foreground()
+    assert transport.sent == [("keyevent", "KEYCODE_WAKEUP")]
+
+
+def test_secure_lock_never_receives_input(transport):
+    transport.replies[("shell", "dumpsys", "window", "policy")] = (
+        POLICY.replace(b"showing=false", b"showing=true").replace(b"AWAKE", b"SLEEP") + b"\nsecure=true"
+    )
+    with pytest.raises(RuntimeError, match="安全锁屏"):
+        transport.device.foreground()
+    assert not transport.sent
+
+
+@pytest.mark.parametrize(("attrs", "count"), [
+    ('text=""', 0), ('text="推荐词" hint="推荐词"', 0), ('text="搜索热门" showing-hint-text="true"', 0),
+    ('text="abc" hint="搜索"', 3), ('text="secret" password="true"', None),
+])
+def test_editor_exposes_count_not_placeholder_or_input(transport, attrs, count):
+    cmd = ("exec-out", "uiautomator", "dump", "/dev/tty")
+    transport.replies[cmd] = (
+        f'<hierarchy><node package="{CALC}" class="android.widget.EditText" focused="true" '
+        f'clickable="true" enabled="true" bounds="[10,20][90,40]" {attrs}/></hierarchy>'
+    ).encode()
+    assert transport.device.controls() == []
+    assert transport.device.focused_editor == (None if count is None else (count, (10, 20, 90, 40)))
+    transport.replies[cmd] = b"malformed"
+    assert transport.device.controls() == []
+    assert transport.device.focused_editor is None

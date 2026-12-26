@@ -319,3 +319,19 @@ def test_operation_details_discarded_on_navigation_or_removed_event(chat):
     task["events"][0].pop("has_detail")
     assert "新结果" not in _render(chat, [task])
     assert not chat._details
+
+
+def test_inline_screenshot_survives_collapsed_trace(chat):
+    from PIL import Image
+    from allround.phone import _image_url
+
+    task = _turn(1)
+    task["events"] = [{"kind": "screenshot", "id": 21, "message": "手机截图已添加到对话"}]
+    _render(chat, [task, _turn(2)])
+    assert not chat.rows["1"].expanded
+    record = chat.owner.load_detail.call_args.args
+    assert record[:2] == ("1", 21)
+    record[2](_image_url(Image.new("RGB", (100, 200), "red")))
+    chat.owner.root.update()
+    assert len(chat.rows["1"].photos) == 1
+    assert not chat.rows["1"].expanded

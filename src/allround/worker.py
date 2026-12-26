@@ -174,10 +174,15 @@ class Worker:
         def record_model(summary: str, reasoning: str | None, *, detail=None) -> None:
             self.store.add_event(task_id, "model", summary, reasoning=reasoning, detail=detail)
 
+        def screenshot(frame):
+            if not self.store.add_event(task_id, "screenshot", "手机截图已添加到对话", detail=frame):
+                raise RuntimeError("手机截图保存失败。")
+            self._progress(task_id, "screenshot", "手机截图已添加到对话")
+
         return await self.engine.run(
             text,
             history=history,
-            report=DetailReporter(report),
+            report=DetailReporter(report, screenshot=screenshot),
             on_model_call=DetailReporter(record_model),
             on_model_preview=on_preview,
             **route,
